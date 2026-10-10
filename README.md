@@ -16,7 +16,7 @@ Requirements: Python 3, [PyQt6](https://pypi.org/project/PyQt6/), and a composit
 
 ```sh
 sudo apt install python3-pyqt6        # Debian / Ubuntu; elsewhere: pip install PyQt6
-git clone https://github.com/saimum10/spidereko
+git clone https://github.com/saimum10/spidereko_v1
 python3 spidereko/spidereko.py -install
 ```
 
