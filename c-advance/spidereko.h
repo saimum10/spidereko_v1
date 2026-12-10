@@ -1,7 +1,4 @@
-/* spidereko ADVANCE - a spider that chases your mouse pointer (C + Xlib + Cairo)
- * Same program as c/, plus one extra choice for when the pointer stops:
- *   - fall asleep (as always), or
- *   - weave a web and hang on it (writing the "web text" in silk, if there is one).
+/* spidereko - a spider that chases your mouse pointer (C + Xlib + Cairo)
  * Shared declarations. */
 #ifndef SPIDEREKO_H
 #define SPIDEREKO_H
@@ -12,13 +9,13 @@
 #include <cairo.h>
 #include <X11/Xlib.h>
 
-#define APP_NAME "spidereko"
+#define APP_NAME "spidereko-advance"
+#define WEBTEXT_BYTES 128     /* room for the web text (UTF-8, with the terminating 0)   */
+#define WEBTEXT_CHARS 40      /* ... but at most this many characters                    */
 
 typedef double complex cplx;
 
 /* ------------------------------------------------------------------ settings */
-#define WEBTEXT_MAX 96               /* bytes (UTF-8) incl. the terminating 0 */
-
 enum { K_ENABLED, K_SPEED, K_IDLE, K_SIZE, K_LIFT, K_FG, K_BG, K_ACCENT,
        K_FPS, K_TOFOCUS, K_SHADOW, K_HIDEFS, K_WEB, K_WEBTEXT, K_COUNT };
 enum { KIND_BOOL, KIND_NUM, KIND_COLOR, KIND_TEXT };
@@ -30,12 +27,12 @@ typedef struct {
     int fps;
     int tofocus, shadow;
     int hidefs;                      /* hide the spider while a full-screen window is in front */
-    int web;                         /* 0 = fall asleep when the pointer stops, 1 = weave a web and hang on it */
-    char webtext[WEBTEXT_MAX];       /* written in silk on the web; empty = the spider weaves its own web */
+    int web;                         /* ADVANCE: weave a web and hang in it instead of falling asleep */
+    char webtext[WEBTEXT_BYTES];     /* ADVANCE: what the spider writes with its web ("" = an ordinary web) */
 } Cfg;
 
 typedef struct { double r, g, b, a; } Rgba;
-typedef struct { Rgba fg, bg, accent; } Palette;
+typedef struct Palette { Rgba fg, bg, accent; } Palette;
 
 extern const Cfg DEFAULTS;
 extern const char *const KEY_NAME[K_COUNT];
@@ -45,9 +42,7 @@ void        key_limits(int key, double *lo, double *hi);
 double      cfg_get_num(const Cfg *c, int key);
 const char *cfg_get_str(const Cfg *c, int key);
 int         cfg_set_num(Cfg *c, int key, double v, char *err, size_t en);   /* 0 ok, -1 + message */
-int         cfg_set_str(Cfg *c, int key, const char *s, char *err, size_t en);   /* colours and the web text */
-int         utf8_valid(const char *s);
-size_t      utf8_prev(const char *s, size_t len);       /* byte length without the last character */
+int         cfg_set_str(Cfg *c, int key, const char *s, char *err, size_t en);
 int         cfg_key_equal(const Cfg *a, const Cfg *b, int key);
 void        cfg_copy_key(Cfg *dst, const Cfg *src, int key);
 void        cfg_load(Cfg *out);              /* defaults + whatever the file holds (bad values ignored) */
@@ -59,11 +54,30 @@ int  color_valid(const char *s);
 int  color_parse(const char *s, Rgba *out);  /* #rgb #rrggbb #aarrggbb or an X colour name */
 void palette_from_cfg(const Cfg *c, Palette *p);
 
-/* ------------------------------------------------------------------ simulation */
-enum { CHASE, SLEEP, WEAVE };      /* WEAVE = weaving a web / hanging on it (advance) */
+/* text helpers (web.c) */
+int         utf8_next(const char **pp);      /* next code point and advance; 0 = end, -1 = bad UTF-8 */
+int         utf8_chars(const char *s);
+int         text_valid(const char *s);       /* valid UTF-8, no control characters, short enough */
+const char *font_for_cp(int cp);             /* cairo font family that should draw this character */
 
-#define WEB_ORB  0                 /* no text: an orb web                    */
-#define WEB_TEXT 1                 /* text written in silk                   */
+/* ------------------------------------------------------------------ the web (ADVANCE) */
+typedef struct { double x, y; int draw; } WPt;   /* draw: 0 walk, 1 frame thread, 2 faint guide (text), 3 spiral/hub thread, 4 anchor thread + ring (see web.c) */
+typedef struct Web {
+    WPt *pt;
+    double *cum;                     /* path length up to each point */
+    int n, cap;
+    double total, speed;             /* whole path length; walking speed while weaving (px/s) */
+    double x0, y0, x1, y1;           /* bounding box in screen coordinates (includes the hanging spider) */
+    int text;                        /* 1 = the path writes text, 0 = an orb web */
+} Web;
+
+void web_free(Web *w);
+void web_build(Web *w, cplx origin, double u, const char *text, double max_w, int below);
+cplx web_point(const Web *w, double d);
+void web_paint(cairo_t *cr, const Web *w, double d, double u, double ox, double oy, const struct Palette *pal, double alpha);
+
+/* ------------------------------------------------------------------ simulation */
+enum { CHASE, SLEEP, WEB };
 
 #define EDGE_MARGIN 4.0   /* body units: never sit closer than this to the top edge of the screen */
 #define CALM_MS     66    /* redraw interval while standing still (only the breathing moves)   */
@@ -81,25 +95,16 @@ typedef struct {
     double heading, curl, idle_t, time;
     int state;
     Leg legs[8];
+    const Web *web;                  /* ADVANCE: the web being woven (owned by gui.c), NULL until it is built */
+    double web_d;                    /* how far along the web's path the spider has walked */
+    cplx web_origin;                 /* where the spider hangs */
     double u, L1, L2, rest_radius, max_reach, arrive_r, turn_min, look_min, sit_dist;
     int window_size;
-    /* ---- the web (advance) ---- */
-    int    web_kind, web_phase;      /* WEB_ORB / WEB_TEXT; text: 0 walking to the start, 1 writing, 2 done and hanging */
-    cplx   web_hang;                 /* the point the spider hangs from (where it sat down)                         */
-    double web_t, web_a, web_rx;     /* weaving progress 0..1, visibility 0..1, how far (x, px) the silk reaches   */
-    double web_hw, web_dx, web_dy;   /* text: half width, and where its centre is relative to web_hang (latched)    */
-    double web_req_dx, web_req_dy;   /* what the GUI would like for the next web                                   */
-    double web_hang_k, wig;          /* 0..1: hanging on its thread; leg fidget while weaving                       */
-    cplx   sway;                     /* gentle swing while hanging (drawing only)                                   */
 } Sim;
 
 void sim_init(Sim *s, const Cfg *cfg, cplx start);
 void sim_set_size(Sim *s);
 void sim_wake(Sim *s);
-void sim_set_web(Sim *s, int kind, double half_w, double dx, double dy);
-void sim_web_restart(Sim *s);
-int  sim_web_visible(const Sim *s);
-cplx sim_web_center(const Sim *s);
 cplx sim_anchor_for(const Sim *s, cplx look);
 void sim_step(Sim *s, double dt, cplx target, cplx look);
 int  sim_settled(const Sim *s);
@@ -111,17 +116,6 @@ void  paint_spider(cairo_t *cr, const Sim *s, double ox, double oy, const Palett
 void  draw_icon(cairo_t *cr, double size, int style);     /* style 0 = app tile, 1 = tray */
 int   save_icon_png(const char *path, int size, int style);
 char *icon_svg(int style);                                  /* malloc'd */
-
-/* ------------------------------------------------------------------ silk (web.c) */
-void   web_layout(const char *text, double u, double max_w);   /* cheap when nothing changed */
-int    web_is_text(void);
-double web_half_w(void);                                       /* text: half the width of the silk text; else the web radius */
-double web_half_h(void);
-void   web_bounds(const Sim *s, double *x0, double *y0, double *x1, double *y1);
-void   paint_web(cairo_t *cr, const Sim *s, double ox, double oy, const Palette *pal);
-/* text for the settings window (Pango when available - needed for Bengali and other scripts - else plain Cairo) */
-double rich_text_width(cairo_t *cr, const char *s, double px, int bold);
-void   rich_text(cairo_t *cr, double x, double baseline, const char *s, double px, int bold, Rgba c);
 
 /* ------------------------------------------------------------------ processes, install */
 int  try_lock(void);                 /* 1 = we are THE spider now */
@@ -137,6 +131,7 @@ int  run_gui(Cfg *conf, int show_settings);
 
 /* services gui.c offers to ui.c */
 extern Display *g_dpy;
+extern XIM      g_xim;
 extern int      g_scr;
 extern Window   g_root;
 extern Cfg      g_cfg;

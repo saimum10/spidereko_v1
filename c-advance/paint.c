@@ -33,8 +33,6 @@ static void triangle(cairo_t *cr, double x1, double y1, double x2, double y2, do
 void paint_spider(cairo_t *cr, const Sim *s, double ox, double oy, const Palette *pal, int shadow)
 {
     double u = s->u;
-    ox -= creal(s->sway);                                  /* a hanging spider swings gently (everything moves together) */
-    oy -= cimag(s->sway);
     double w_thigh = 0.38 * u, w_shin = 0.28 * u, extra = 0.26 * u;
     cplx J[8][3];
     for (int i = 0; i < 8; i++) sim_leg_joints(s, &s->legs[i], &J[i][0], &J[i][1], &J[i][2]);

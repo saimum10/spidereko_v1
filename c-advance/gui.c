@@ -25,6 +25,7 @@
     "follow the pointer properly. Log in with an X11 session (on KDE: choose 'Plasma (X11)' on the login screen)."
 
 Display *g_dpy;
+XIM      g_xim;                       /* input method (UTF-8 typing, Bengali keyboards, ...), may be NULL */
 int      g_scr;
 Window   g_root;
 Cfg      g_cfg;                       /* the LIVE settings: the simulation reads them every step */
@@ -98,137 +99,207 @@ int app_monitor_at(int x, int y, int *mx, int *my, int *mw, int *mh)
 int app_wayland(void) { return wayland; }
 void app_quit(void) { quitting = 1; }
 
-/* ------------------------------------------------------------------ the overlay window */
-static struct {
+/* ------------------------------------------------------------------ the overlay windows */
+/* Two click-through windows made the same way: the spider's (small, follows the spider) and - ADVANCE - the web's
+ * (as big as the web, it stays where it was woven and is drawn under the spider). */
+typedef struct {
     Window win;
-    int argb, w, h, mapped, placed, px, py, ox, oy;     /* the window is as big as the spider - or as its web */
-    Visual *vis;
+    int argb, w, h, mapped, placed, px, py, ox, oy;      /* ox, oy: world position of the window's top-left corner */
     cairo_surface_t *img, *xs;
     cairo_t *icr;
     unsigned char *bits;
-} ov;
+} Layer;
+static Layer ov, wl;                       /* ov = the spider, wl = the web */
+static Visual *g_vis;
+static Colormap g_cmap;
+static int g_argb, g_depth;
 
-static void overlay_surfaces(void)
+static void layer_surfaces(Layer *L)
 {
-    ov.img = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, ov.w, ov.h);
-    ov.icr = cairo_create(ov.img);
-    ov.xs = cairo_xlib_surface_create(g_dpy, ov.win, ov.vis, ov.w, ov.h);
-    free(ov.bits);
-    ov.bits = ov.argb ? NULL : calloc((size_t)((ov.w + 7) / 8) * ov.h, 1);
+    L->img = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, L->w, L->h);
+    L->icr = cairo_create(L->img);
+    L->xs = cairo_xlib_surface_create(g_dpy, L->win, g_vis, L->w, L->h);
+    free(L->bits);
+    L->bits = g_argb ? NULL : calloc((size_t)((L->w + 7) / 8) * L->h, 1);
 }
 
-static void overlay_free_surfaces(void)
+static void layer_free_surfaces(Layer *L)
 {
-    cairo_destroy(ov.icr);
-    cairo_surface_destroy(ov.img);
-    cairo_surface_destroy(ov.xs);
+    cairo_destroy(L->icr);
+    cairo_surface_destroy(L->img);
+    cairo_surface_destroy(L->xs);
 }
 
-static void overlay_create(void)
+static void visual_setup(void)
 {
     char name[48];
     snprintf(name, sizeof name, "_NET_WM_CM_S%d", g_scr);
     int comp = XGetSelectionOwner(g_dpy, XInternAtom(g_dpy, name, False)) != None;
     XVisualInfo vi;
     int have32 = XMatchVisualInfo(g_dpy, g_scr, 32, TrueColor, &vi);
-    int depth;
-    Colormap cmap;
-    ov.argb = comp && have32;
-    if (ov.argb) {
-        ov.vis = vi.visual;
-        depth = 32;
-        cmap = XCreateColormap(g_dpy, g_root, ov.vis, AllocNone);
+    g_argb = comp && have32;
+    if (g_argb) {
+        g_vis = vi.visual;
+        g_depth = 32;
+        g_cmap = XCreateColormap(g_dpy, g_root, g_vis, AllocNone);
     } else {
-        ov.vis = DefaultVisual(g_dpy, g_scr);
-        depth = DefaultDepth(g_dpy, g_scr);
-        cmap = DefaultColormap(g_dpy, g_scr);
-        fprintf(stderr, "spidereko: no compositing manager%s - drawing a hard-edged shaped window instead.\n",
+        g_vis = DefaultVisual(g_dpy, g_scr);
+        g_depth = DefaultDepth(g_dpy, g_scr);
+        g_cmap = DefaultColormap(g_dpy, g_scr);
+        fprintf(stderr, "spidereko-advance: no compositing manager%s - drawing a hard-edged shaped window instead.\n",
                 have32 ? "" : " / ARGB visual");
     }
+}
+
+static void layer_create(Layer *L, int w, int h)
+{
     XSetWindowAttributes a;
     memset(&a, 0, sizeof a);
     a.override_redirect = True;                 /* no window manager: no frame, always on top, no focus */
-    a.colormap = cmap;
+    a.colormap = g_cmap;
     a.background_pixel = 0;
     a.border_pixel = 0;
     a.event_mask = ExposureMask;
-    ov.w = ov.h = sim.window_size;
-    ov.win = XCreateWindow(g_dpy, g_root, 0, 0, ov.w, ov.h, 0, depth, InputOutput, ov.vis,
+    L->w = w;
+    L->h = h;
+    L->argb = g_argb;
+    L->win = XCreateWindow(g_dpy, g_root, 0, 0, w, h, 0, g_depth, InputOutput, g_vis,
                            CWOverrideRedirect | CWColormap | CWBackPixel | CWBorderPixel | CWEventMask, &a);
-    XShapeCombineRectangles(g_dpy, ov.win, ShapeInput, 0, 0, NULL, 0, ShapeSet, Unsorted);   /* clicks go through */
-    XClassHint ch = {(char *)APP_NAME, (char *)"Spidereko"};
-    XSetClassHint(g_dpy, ov.win, &ch);
-    overlay_surfaces();
+    XShapeCombineRectangles(g_dpy, L->win, ShapeInput, 0, 0, NULL, 0, ShapeSet, Unsorted);   /* clicks go through */
+    XClassHint ch = {(char *)APP_NAME, (char *)"SpiderekoAdvance"};
+    XSetClassHint(g_dpy, L->win, &ch);
+    layer_surfaces(L);
 }
 
-static void overlay_resize(int w, int h)
+static void layer_size(Layer *L, int w, int h)
 {
-    if (w == ov.w && h == ov.h) return;
-    overlay_free_surfaces();
-    ov.w = w;
-    ov.h = h;
-    XResizeWindow(g_dpy, ov.win, w, h);
-    overlay_surfaces();
+    if (w == L->w && h == L->h) return;
+    layer_free_surfaces(L);
+    L->w = w;
+    L->h = h;
+    XResizeWindow(g_dpy, L->win, (unsigned)w, (unsigned)h);
+    layer_surfaces(L);
 }
 
-/* The window covers the spider - and, while there is a web, the web too (the web is drawn in screen coordinates). */
-static void overlay_fit(void)
+static void layer_clear(Layer *L)
 {
-    int ws = sim.window_size;
-    int x0 = (int)floor(creal(sim.pos) - ws / 2.0), y0 = (int)floor(cimag(sim.pos) - ws / 2.0);
-    int x1 = x0 + ws, y1 = y0 + ws;
-    if (sim_web_visible(&sim)) {
-        double a, b, c, d;
-        web_bounds(&sim, &a, &b, &c, &d);
-        int wx0 = (int)floor(a), wy0 = (int)floor(b), wx1 = (int)ceil(c), wy1 = (int)ceil(d);
-        if (wx0 < x0) x0 = wx0;
-        if (wy0 < y0) y0 = wy0;
-        if (wx1 > x1) x1 = wx1;
-        if (wy1 > y1) y1 = wy1;
+    cairo_t *cr = L->icr;
+    cairo_save(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_restore(cr);
+}
+
+static void layer_flush(Layer *L)                /* the image -> the window */
+{
+    cairo_surface_flush(L->img);
+    cairo_t *wc = cairo_create(L->xs);
+    if (g_argb) {
+        cairo_set_operator(wc, CAIRO_OPERATOR_SOURCE);          /* one upload per frame, no flicker */
+        cairo_set_source_surface(wc, L->img, 0, 0);
+        cairo_paint(wc);
+    } else {
+        cairo_set_source_rgb(wc, 0, 0, 0);
+        cairo_paint(wc);
+        cairo_set_source_surface(wc, L->img, 0, 0);
+        cairo_paint(wc);
     }
-    if (x1 - x0 > 16000) x1 = x0 + 16000;
-    if (y1 - y0 > 16000) y1 = y0 + 16000;
-    overlay_resize(x1 - x0, y1 - y0);
-    ov.ox = x0;
-    ov.oy = y0;
+    cairo_destroy(wc);
+    cairo_surface_flush(L->xs);
+
+    if (!g_argb && L->bits) {                                   /* no compositor: cut the window to the shape */
+        int w = L->w, h = L->h, bpl = (w + 7) / 8, stride = cairo_image_surface_get_stride(L->img);
+        unsigned char *d = cairo_image_surface_get_data(L->img);
+        memset(L->bits, 0, (size_t)bpl * h);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+                if (d[y * stride + x * 4 + 3] >= 96) L->bits[y * bpl + (x >> 3)] |= 1 << (x & 7);
+        Pixmap pm = XCreateBitmapFromData(g_dpy, L->win, (char *)L->bits, (unsigned)w, (unsigned)h);
+        XShapeCombineMask(g_dpy, L->win, ShapeBounding, 0, 0, pm, ShapeSet);
+        XFreePixmap(g_dpy, pm);
+    }
 }
 
 static void overlay_render(void)
 {
     if (!ov.mapped) return;
-    cairo_t *cr = ov.icr;
-    cairo_save(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-    cairo_paint(cr);
-    cairo_restore(cr);
-    paint_web(cr, &sim, ov.ox, ov.oy, &pal);                    /* the silk first, the spider on top of it */
-    paint_spider(cr, &sim, ov.ox, ov.oy, &pal, g_cfg.shadow);
-    cairo_surface_flush(ov.img);
+    layer_clear(&ov);
+    paint_spider(ov.icr, &sim, ov.ox, ov.oy, &pal, g_cfg.shadow);
+    layer_flush(&ov);
+}
 
-    cairo_t *wc = cairo_create(ov.xs);
-    if (ov.argb) {
-        cairo_set_operator(wc, CAIRO_OPERATOR_SOURCE);          /* one upload per frame, no flicker */
-        cairo_set_source_surface(wc, ov.img, 0, 0);
-        cairo_paint(wc);
-    } else {
-        cairo_set_source_rgb(wc, 0, 0, 0);
-        cairo_paint(wc);
-        cairo_set_source_surface(wc, ov.img, 0, 0);
-        cairo_paint(wc);
+/* ------------------------------------------------------------------ the web (ADVANCE) */
+static Web web;                            /* the web being woven, or fading away */
+static int web_live, web_fading;           /* a web is on the screen / it is fading out */
+static double web_shown = -1, web_cur_d, web_cur_a = 1;   /* how much of it the window shows now (-1 = redraw) */
+static int64_t web_fade_t0;
+#define WEB_FADE_MS 700
+
+static void web_teardown(void)             /* forget the web completely (also when the settings change) */
+{
+    if (wl.win && wl.mapped) {
+        XUnmapWindow(g_dpy, wl.win);
+        wl.mapped = 0;
     }
-    cairo_destroy(wc);
-    cairo_surface_flush(ov.xs);
+    web_free(&web);
+    sim.web = NULL;
+    web_live = web_fading = 0;
+    web_shown = -1;
+}
 
-    if (!ov.argb && ov.bits) {                                  /* no compositor: cut the window to the shape */
-        int w = ov.w, h = ov.h, bpl = (w + 7) / 8, stride = cairo_image_surface_get_stride(ov.img);
-        unsigned char *d = cairo_image_surface_get_data(ov.img);
-        memset(ov.bits, 0, (size_t)bpl * h);
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++)
-                if (d[y * stride + x * 4 + 3] >= 96) ov.bits[y * bpl + (x >> 3)] |= 1 << (x & 7);
-        Pixmap pm = XCreateBitmapFromData(g_dpy, ov.win, (char *)ov.bits, w, h);
-        XShapeCombineMask(g_dpy, ov.win, ShapeBounding, 0, 0, pm, ShapeSet);
-        XFreePixmap(g_dpy, pm);
+static void web_render(double d, double alpha)
+{
+    if (!wl.win || !wl.mapped) return;
+    layer_clear(&wl);
+    web_paint(wl.icr, &web, d, sim.u, wl.ox, wl.oy, &pal, alpha);
+    layer_flush(&wl);
+    web_shown = web_cur_d = d;
+    web_cur_a = alpha;
+}
+
+static void web_start(void)                /* the spider has stopped moving: build its web where it hangs */
+{
+    int mx, my, mw, mh;
+    app_monitor_at((int)creal(sim.web_origin), (int)cimag(sim.web_origin), &mx, &my, &mw, &mh);
+    int below = cimag(sim.web_origin) - my < 20.0 * sim.u;     /* too near the top edge: write under the spider */
+    web_build(&web, sim.web_origin, sim.u, g_cfg.webtext, 0.92 * mw, below);
+    int w = (int)(web.x1 - web.x0), h = (int)(web.y1 - web.y0);
+    if (web.n < 2 || w < 1 || h < 1 || w > 8192 || h > 8192) {  /* nothing sensible to draw: just hang there */
+        web_free(&web);
+        return;
+    }
+    sim.web = &web;
+    sim.web_d = 0;
+    if (!wl.win) layer_create(&wl, w, h);
+    else layer_size(&wl, w, h);
+    wl.ox = (int)web.x0;
+    wl.oy = (int)web.y0;
+    XMoveWindow(g_dpy, wl.win, wl.ox, wl.oy);
+    layer_clear(&wl);
+    layer_flush(&wl);
+    XMapWindow(g_dpy, wl.win);
+    wl.mapped = 1;
+    XRaiseWindow(g_dpy, ov.win);               /* the spider stays above its web */
+    web_live = 1;
+    web_fading = 0;
+    web_shown = -1;
+}
+
+static void web_update(int64_t now)       /* once per tick: build / draw / fade */
+{
+    if (sim.state == WEB) {
+        if (web_fading) web_teardown();    /* a new web starts while the old one is still fading */
+        if (!web_live) web_start();
+        if (web_live && sim.web_d != web_shown) web_render(sim.web_d, 1.0);
+    } else if (web_live && !web_fading) {  /* the spider has left its web */
+        web_fading = 1;
+        web_fade_t0 = now;
+        sim.web = NULL;
+    }
+    if (web_fading) {
+        double a = 1.0 - (double)(now - web_fade_t0) / WEB_FADE_MS;
+        if (a <= 0) web_teardown();
+        else web_render(web.total, a);
     }
 }
 
@@ -335,6 +406,7 @@ static void set_paused(int p)
     if (p) {
         XUnmapWindow(g_dpy, ov.win);
         ov.mapped = 0;
+        web_teardown();
         t_tick = t_raise = t_focus = NEVER;
     } else {
         last_tick_ms = now;
@@ -354,11 +426,12 @@ static void apply_settings(const Cfg *n)
     palette_from_cfg(&g_cfg, &pal);
     if (g_cfg.size != old.size) {
         sim_set_size(&sim);
-        overlay_resize(sim.window_size, sim.window_size);
+        layer_size(&ov, sim.window_size, sim.window_size);
     }
-    if (g_cfg.size != old.size || g_cfg.lift != old.lift) sim_wake(&sim);   /* a sleeper must reach its new spot */
-    if (g_cfg.web != old.web) sim_wake(&sim);                               /* sleep <-> web: start over with the new choice */
-    if (strcmp(g_cfg.webtext, old.webtext)) sim_web_restart(&sim);          /* new text: write it again */
+    int web_changed = g_cfg.web != old.web || strcmp(g_cfg.webtext, old.webtext) != 0 || g_cfg.size != old.size;
+    if (web_changed) web_teardown();                                         /* weave the new web from scratch */
+    web_shown = -1;                                                          /* (new colours: draw the web again) */
+    if (g_cfg.size != old.size || g_cfg.lift != old.lift || web_changed) sim_wake(&sim);   /* a sleeper must reach its new spot */
     fast_ms = g_cfg.fps > 0 ? 1000 / g_cfg.fps : 33;
     if (fast_ms < 5) fast_ms = 5;
     if (!g_cfg.enabled || !g_cfg.hidefs) fs_hidden = 0;
@@ -378,7 +451,7 @@ static void save_now(void)
 {
     t_save = NEVER;
     if (cfg_save(&g_cfg) == 0) last_disk = g_cfg;
-    else fprintf(stderr, "spidereko: cannot save the settings: %s\n", strerror(errno));   /* never fatal */
+    else fprintf(stderr, "spidereko-advance: cannot save the settings: %s\n", strerror(errno));   /* never fatal */
 }
 
 void app_commit_num(int key, double v)
@@ -459,7 +532,7 @@ static int tray_dock(void)
         tray.win = XCreateSimpleWindow(g_dpy, g_root, 0, 0, 24, 24, 0, 0, 0);
         XSelectInput(g_dpy, tray.win, ExposureMask | ButtonPressMask | StructureNotifyMask);
         XSetWindowBackgroundPixmap(g_dpy, tray.win, ParentRelative);
-        XClassHint ch = {(char *)APP_NAME, (char *)"Spidereko"};
+        XClassHint ch = {(char *)APP_NAME, (char *)"SpiderekoAdvance"};
         XSetClassHint(g_dpy, tray.win, &ch);
         long info[2] = {0, 1};                                     /* XEmbed version 0, "mapped" */
         XChangeProperty(g_dpy, tray.win, a_xembed_info, a_xembed_info, 32, PropModeReplace, (unsigned char *)info, 2);
@@ -505,27 +578,6 @@ static cplx keep_on_screen(cplx target, cplx look)
     return target;
 }
 
-/* Tell the simulation how big the silk text is and where it should go (above the spider, or below it near the
- * top edge of the screen; pushed sideways if it would leave the screen). */
-static void web_prepare(cplx target)
-{
-    int mx, my, mw, mh;
-    app_monitor_at((int)creal(sim.pos), (int)cimag(sim.pos), &mx, &my, &mw, &mh);
-    web_layout(g_cfg.webtext, sim.u, mw * 0.85);
-    double dx = 0, dy = 0, u = sim.u;
-    if (web_is_text()) {
-        double hw = web_half_w(), hh = web_half_h();
-        dy = -(6.0 * u + hh);
-        if (cimag(target) + dy - hh < my + 2) dy = 4.5 * u + hh;             /* no room above: write below the spider */
-        double lo = mx + hw + 6, hi = mx + mw - hw - 6, cx = creal(target);
-        if (lo > hi) cx = mx + mw / 2.0;                                       /* wider than the screen allows: centre it */
-        else if (cx < lo) cx = lo;
-        else if (cx > hi) cx = hi;
-        dx = cx - creal(target);
-    }
-    sim_set_web(&sim, web_is_text() ? WEB_TEXT : WEB_ORB, web_half_w(), dx, dy);
-}
-
 static void tick(int64_t now)
 {
     double real = (now - last_tick_ms) / 1000.0;
@@ -535,12 +587,13 @@ static void tick(int64_t now)
 
     cplx look = (g_cfg.tofocus && focus_ok) ? focus_target : pointer_pos();
     cplx target = keep_on_screen(sim_anchor_for(&sim, look), look);
-    web_prepare(target);
     int n = (int)ceil(real / 0.05);                  /* a slow tick is simulated in small steps: same behaviour */
     if (n < 1) n = 1;
     for (int i = 0; i < n; i++) sim_step(&sim, real / n, target, look);
 
-    overlay_fit();
+    web_update(now);
+    ov.ox = (int)floor(creal(sim.pos) - ov.w / 2.0);
+    ov.oy = (int)floor(cimag(sim.pos) - ov.h / 2.0);
     if (!ov.placed || ov.ox != ov.px || ov.oy != ov.py) {    /* a standing spider needs no window move at all */
         XMoveWindow(g_dpy, ov.win, ov.ox, ov.oy);
         ov.px = ov.ox; ov.py = ov.oy; ov.placed = 1;
@@ -551,6 +604,7 @@ static void tick(int64_t now)
     if (settled) interval = SLEEP_MS;
     else if (sim_calm(&sim)) interval = fast_ms > CALM_MS ? fast_ms : CALM_MS;
     else interval = fast_ms;
+    if (web_fading && interval > fast_ms) interval = fast_ms;
     t_tick = now + interval;
 }
 
@@ -570,6 +624,7 @@ static void timers_due(void)
     if (now >= t_fs) fs_poll(now);
     if (now >= t_tick) tick(now);
     if (now >= t_raise) {
+        if (wl.mapped) XRaiseWindow(g_dpy, wl.win);
         XRaiseWindow(g_dpy, ov.win);
         t_raise = paused ? NEVER : now + 3000;           /* stay above windows that get raised later */
     }
@@ -593,6 +648,7 @@ static void handle_event(XEvent *ev)
     case Expose:
         if (ev->xexpose.count) break;
         if (ev->xexpose.window == ov.win) overlay_render();
+        else if (ev->xexpose.window == wl.win) web_render(web_cur_d, web_cur_a);
         else if (ev->xexpose.window == tray.win) tray_draw();
         break;
     case ConfigureNotify:
@@ -624,7 +680,7 @@ static void notify_wayland(void)
         if (fork() == 0) {
             int nul = open("/dev/null", O_RDWR);
             if (nul >= 0) { dup2(nul, 1); dup2(nul, 2); }
-            execlp("notify-send", "notify-send", "-a", "Spidereko", "-t", "20000", "Spidereko", WAYLAND_WARNING, (char *)NULL);
+            execlp("notify-send", "notify-send", "-a", "Spidereko Advance", "-t", "20000", "Spidereko Advance", WAYLAND_WARNING, (char *)NULL);
         }
         _exit(0);
     }
@@ -635,14 +691,18 @@ int run_gui(Cfg *conf, int show_settings)
 {
     const char *session = getenv("XDG_SESSION_TYPE");
     wayland = session && !strcasecmp(session, "wayland");
-    if (wayland) fprintf(stderr, "spidereko: warning - %s\n", WAYLAND_WARNING);
+    if (wayland) fprintf(stderr, "spidereko-advance: warning - %s\n", WAYLAND_WARNING);
 
     XSetErrorHandler(on_x_error);
     XSetIOErrorHandler(on_io_error);
     g_dpy = XOpenDisplay(NULL);
     if (!g_dpy) {
-        fprintf(stderr, "spidereko: cannot open the X display (is DISPLAY set? this needs an X11 session)\n");
+        fprintf(stderr, "spidereko-advance: cannot open the X display (is DISPLAY set? this needs an X11 session)\n");
         return 1;
+    }
+    if (XSupportsLocale()) {
+        XSetLocaleModifiers("");
+        g_xim = XOpenIM(g_dpy, NULL, NULL, NULL);
     }
     g_scr = DefaultScreen(g_dpy);
     g_root = RootWindow(g_dpy, g_scr);
@@ -686,7 +746,8 @@ int run_gui(Cfg *conf, int show_settings)
     t_mon = now_ms() + 5000;
     cplx cur = pointer_pos();
     sim_init(&sim, &g_cfg, creal(cur) + 140 * g_cfg.size + I * cimag(cur));
-    overlay_create();
+    visual_setup();
+    layer_create(&ov, sim.window_size, sim.window_size);
     last_tick_ms = now_ms();
     fs_hidden = g_cfg.enabled && g_cfg.hidefs && fs_check();      /* already full-screen at start: stay hidden */
     if (g_cfg.enabled && !fs_hidden) set_paused(0);
@@ -713,7 +774,7 @@ int run_gui(Cfg *conf, int show_settings)
         while (XPending(g_dpy)) {
             XEvent ev;
             XNextEvent(g_dpy, &ev);
-            if (XFilterEvent(&ev, None)) continue;        /* the input method (typing Bengali etc.) gets its keys first */
+            if (XFilterEvent(&ev, None)) continue;              /* eaten by the input method */
             handle_event(&ev);
         }
         timers_due();

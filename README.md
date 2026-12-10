@@ -37,24 +37,6 @@ desktop they differ a little, the ratio is what matters.*
 **Install only one of them** - both install to the same place (`~/.local/bin/spidereko`). Installing the
 other one later simply replaces it, and your settings stay.
 
-## Advance version: the spider weaves a web instead of sleeping
-
-`c-advance/` is a copy of the C version with **one extra choice** for what the spider does when the pointer stops:
-
-* **falls asleep** (z z z) - exactly as before, still the default, or
-* **weaves a web and hangs on it** - it never goes to sleep. It hangs head-down above the pointer and, if you
-  typed a **Web text** in the settings window, it walks along and *writes that text in silk threads* first;
-  with no text it weaves an orb web of its own and sits in the middle of it. Move the pointer and the web
-  dissolves while the spider runs after you again.
-
-Everything else (all options, settings, tray, `-install` ...) is unchanged; settings are shared with the other versions.
-New options: `-web` / `-noweb`, `-webtext 'TEXT'` (empty `''` = a web without text; up to 95 bytes of UTF-8).
-The *Web text* box in the settings window takes typing (with your input method, so Bengali and other scripts
-work), paste (Ctrl+V, Shift+Insert, middle click) and is applied with **Enter** or the **Set** button.
-Build it with `make -C c-advance` (needs `libpango1.0-dev` as well for Bengali-style complex scripts; without
-it everything works but such scripts are drawn unshaped). The web threads are drawn in the outline color.
-Ready-made files: `spidereko-advance-<version>-x86_64.AppImage` and `spidereko-advance_<version>_amd64.deb`.
-
 ## Requirements (both versions)
 
 * Linux with an **X11 session**. On **Wayland** the spider cannot see the pointer, so it will not follow
@@ -75,12 +57,10 @@ Every release on the **Releases** page has four files - **pick one**:
 | `spidereko-python-<version>-x86_64.AppImage` | Python version, **portable** (Python and Qt are inside) |
 | `spidereko_<version>_amd64.deb` | C version, installer: `sudo apt install ./spidereko_<version>_amd64.deb` |
 | `spidereko-python_<version>_all.deb` | Python version, installer (uses the system `python3-pyqt6`) |
-| `spidereko-advance-<version>-x86_64.AppImage` | C version **Advance** (web mode), portable |
-| `spidereko-advance_<version>_amd64.deb` | C version **Advance**, installer: `sudo apt install ./spidereko-advance_<version>_amd64.deb` |
 
 To double-click an AppImage: right-click -> Properties -> Permissions -> *Allow executing file as program* (or `chmod +x file`).
 An AppImage can also install itself: `./spidereko-...AppImage -install` (menu entry + `~/.local/bin`), `-uninstall` removes it.
-The `.deb` packages (C, Python, Advance) replace each other. Building from source (below) still works exactly as before.
+The two `.deb` packages replace each other. Building from source (below) still works exactly as before.
 
 ---
 
@@ -148,8 +128,6 @@ Start it with `spidereko`. A tray icon appears: **click** = settings window, **r
 | `spidereko -tofocus` / `-notofocus` | chase the top edge of the focused window / the pointer |
 | `spidereko -shadow` / `-noshadow` | soft shadow under the spider (off by default) |
 | `spidereko -hidefs` / `-nohidefs` | hide the spider while a full-screen window (video, game) is in front / keep it visible (on by default; also a checkbox in the settings window) |
-| `spidereko -web` / `-noweb` | (advance) weave a web and hang on it when the pointer stops / fall asleep as usual |
-| `spidereko -webtext 'Hello'` | (advance) the text the spider writes in silk on its web; `''` = no text, it weaves its own web |
 | `spidereko -reset` | back to the default settings |
 | `spidereko -toggle` | start it, or stop it if it is running |
 | `spidereko -stop` | stop the running spider |
@@ -186,6 +164,22 @@ DESKTOP
 (On KDE you can also add it under *System Settings -> Autostart*.)
 
 ---
+
+## Spidereko Advance (C version + web mode)
+
+`c-advance/` is a copy of the C version with one extra feature. It is a **separate program** (`spidereko-advance`, its own settings in `~/.config/spidereko-advance/`), so it can be installed next to the normal `spidereko`; nothing of the normal versions changed.
+
+Normally the spider falls asleep when you stop moving the mouse - that still works. Advance adds a second choice:
+
+* **Weave a web and hang in it instead of sleeping** (settings checkbox, or `-web` / `-noweb`). When the pointer has been still for the "Rests after" time, the spider walks out and spins an orb web, then hangs in the middle of it, watching the pointer. Move the mouse and the web fades away while the spider runs after you.
+* **Web text** (settings input field, or `-webtext "TEXT"`). If you type something, the spider writes it with web thread (letter outlines) and hangs below it on a thread. Leave it empty and the spider weaves an ordinary web. Up to 40 characters; Ctrl+V pastes, Ctrl+U clears. Near the top edge of the screen the text is written *under* the spider instead of above.
+
+```sh
+cd c-advance && make && ./spidereko-advance -install      # or use the AppImage / .deb from the release
+spidereko-advance -web -webtext "Hello"                     # try it: stop moving the mouse for a few seconds
+```
+
+Notes: Latin letters and digits are drawn exactly. Bengali (and other complex scripts) are drawn letter by letter with no shaping, so vowel signs and conjuncts are not combined the way a proper text renderer would do it. Typing Bengali in the field works through your keyboard layout / input method, or paste it with Ctrl+V. The release workflow builds `spidereko-advance-<version>-x86_64.AppImage` and `spidereko-advance_<version>_amd64.deb` next to the other files.
 
 ## Uninstall
 

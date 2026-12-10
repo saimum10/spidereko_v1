@@ -16,7 +16,7 @@
 static const Rgba C_BG = {0.937, 0.937, 0.949, 1}, C_TEXT = {0.11, 0.11, 0.13, 1},
                   C_TRACK = {0.77, 0.77, 0.80, 1}, C_FILL = {0.36, 0.43, 0.78, 1},
                   C_BTN = {0.86, 0.86, 0.89, 1}, C_EDGE = {0.62, 0.62, 0.68, 1},
-                  C_RED = {0.75, 0.10, 0.10, 1}, C_WHITE = {1, 1, 1, 1}, C_HINT = {0.42, 0.42, 0.48, 1};
+                  C_RED = {0.75, 0.10, 0.10, 1}, C_WHITE = {1, 1, 1, 1};
 
 static void col(cairo_t *cr, Rgba c) { cairo_set_source_rgba(cr, c.r, c.g, c.b, c.a); }
 
@@ -45,6 +45,31 @@ static void text(cairo_t *cr, double x, double y, const char *s, double size, in
     cairo_show_text(cr, s);
 }
 
+/* A line of UTF-8 text, character by character, each with the font that has it. Returns the x where it ended. */
+static double text_utf8(cairo_t *cr, double x, double y, const char *s, double size, Rgba c, int draw)
+{
+    col(cr, c);
+    for (;;) {
+        const char *st = s;
+        int cp = utf8_next(&s);
+        if (cp <= 0) break;
+        char ch[8];
+        size_t len = (size_t)(s - st);
+        memcpy(ch, st, len);
+        ch[len] = 0;
+        cairo_select_font_face(cr, font_for_cp(cp), CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        cairo_set_font_size(cr, size);
+        cairo_text_extents_t e;
+        cairo_text_extents(cr, ch, &e);
+        if (draw) {
+            cairo_move_to(cr, x, y);
+            cairo_show_text(cr, ch);
+        }
+        x += e.x_advance;
+    }
+    return x;
+}
+
 /* ------------------------------------------------------------------ a top-level window drawn through an image */
 typedef struct { Window win; int w, h; cairo_surface_t *img, *xs; } Win;
 
@@ -52,7 +77,7 @@ static void win_props(Win *w, const char *title)
 {
     XChangeProperty(g_dpy, w->win, g_net_wm_name, g_utf8, 8, PropModeReplace, (unsigned char *)title, (int)strlen(title));
     XStoreName(g_dpy, w->win, title);
-    XClassHint ch = {(char *)APP_NAME, (char *)"Spidereko"};
+    XClassHint ch = {(char *)APP_NAME, (char *)"SpiderekoAdvance"};
     XSetClassHint(g_dpy, w->win, &ch);
     Atom proto[1] = {g_wm_delete};
     XSetWMProtocols(g_dpy, w->win, proto, 1);
@@ -137,26 +162,22 @@ static int is_delete(const XEvent *ev)
 }
 
 /* ================================================================== settings window */
-enum { WK_LABEL, WK_CHECK, WK_SLIDER, WK_COLOR, WK_BUTTON, WK_RADIO, WK_TEXTBOX, WK_HINT };
-typedef struct { int kind, key, x, y, w, h; const char *label; int val; } Wd;
+enum { WK_LABEL, WK_CHECK, WK_SLIDER, WK_COLOR, WK_BUTTON, WK_TEXT, WK_HINT };
+typedef struct { int kind, key, x, y, w, h; const char *label; } Wd;
 
 #define SW_W 480
 static Win SW;
-static Wd wd[40];
+static Wd wd[24];
 static int nwd, sw_drag = -1;
-
-/* the web text box: what is typed here is only applied with Enter / "Set" / when the box loses the keyboard */
-static char sw_text[WEBTEXT_MAX];
-static int  sw_focus;
-static XIM  sw_im;
-static XIC  sw_ic;
+static int sw_focus;                      /* the web-text field has the keyboard */
+static XIC sw_ic;                         /* input context: UTF-8 typing, keyboard layouts, input methods */
 static Atom a_clipboard, a_paste;
 
 static const struct { int key; const char *label; double lo, hi, step; const char *fmt; } SL[] = {
     {K_SPEED, "Speed", 50, 2000, 1, "%.0f px/s"},
     {K_SIZE, "Size", 0.3, 8, 0.1, "%.1f\xc3\x97"},
     {K_LIFT, "Height above cursor", -100, 100, 1, "%.0f"},
-    {K_IDLE, "Sleeps / weaves after", 0, 60, 0.1, "%.1f s"},
+    {K_IDLE, "Rests after", 0, 60, 0.1, "%.1f s"},
     {K_FPS, "Smoothness", 10, 120, 1, "%.0f fps"},
 };
 #define NSL ((int)(sizeof SL / sizeof *SL))
@@ -167,14 +188,9 @@ static int sl_index(int key)
     return 0;
 }
 
-static void wd_add_v(int kind, int key, int x, int y, int w, int h, const char *label, int val)
-{
-    if (nwd < 40) wd[nwd++] = (Wd){kind, key, x, y, w, h, label, val};
-}
-
 static void wd_add(int kind, int key, int x, int y, int w, int h, const char *label)
 {
-    wd_add_v(kind, key, x, y, w, h, label, 0);
+    if (nwd < 24) wd[nwd++] = (Wd){kind, key, x, y, w, h, label};
 }
 
 static int sw_layout(void)
@@ -188,19 +204,7 @@ static int sw_layout(void)
         wd_add(WK_SLIDER, SL[i].key, 170, y, 210, 24, SL[i].label);
         y += 34;
     }
-    y += 2;
-    wd_add(WK_LABEL, -1, 16, y, 300, 22, "When the pointer stops, the spider:");
-    y += 28;
-    wd_add_v(WK_RADIO, K_WEB, 24, y, SW_W - 40, 24, "falls asleep  (z z z)", 0);
-    y += 28;
-    wd_add_v(WK_RADIO, K_WEB, 24, y, SW_W - 40, 24, "weaves a web and hangs on it", 1);
-    y += 36;
-    wd_add(WK_LABEL, -1, 16, y, 140, 28, "Web text");
-    wd_add(WK_TEXTBOX, K_WEBTEXT, 170, y, 232, 28, "");
-    wd_add(WK_BUTTON, 2, 410, y, 54, 28, "Set");
-    y += 34;
-    wd_add(WK_HINT, -1, 170, y, 300, 16, "Written in silk. Empty = it weaves its own web.");
-    y += 28;
+    y += 4;
     wd_add(WK_LABEL, -1, 16, y, 140, 28, "Colors");
     wd_add(WK_COLOR, K_FG, 170, y, 92, 28, "Body");
     wd_add(WK_COLOR, K_BG, 268, y, 92, 28, "Outline / eyes");
@@ -211,7 +215,16 @@ static int sw_layout(void)
     wd_add(WK_CHECK, K_TOFOCUS, 16, y, SW_W - 32, 24, "Chase the focused window instead of the pointer");
     y += 32;
     wd_add(WK_CHECK, K_HIDEFS, 16, y, SW_W - 32, 24, "Hide the spider during full-screen video or games");
-    y += 46;
+    y += 40;
+    wd_add(WK_CHECK, K_WEB, 16, y, SW_W - 32, 24, "Weave a web and hang in it instead of sleeping");
+    y += 34;
+    wd_add(WK_LABEL, -1, 16, y, 140, 28, "Web text");
+    wd_add(WK_TEXT, K_WEBTEXT, 170, y, SW_W - 170 - 16, 28, "");
+    y += 30;
+    wd_add(WK_HINT, -1, 170, y, 0, 0, "The spider writes this with its web.");
+    y += 16;
+    wd_add(WK_HINT, -1, 170, y, 0, 0, "Empty = an ordinary web. Ctrl+V pastes, Ctrl+U clears.");
+    y += 34;
     wd_add(WK_BUTTON, 0, 16, y, 150, 30, "Reset to defaults");
     wd_add(WK_BUTTON, 1, SW_W - 16 - 100, y, 100, 30, "Close");
     return y + 30 + 16;
@@ -226,7 +239,6 @@ static double lightness(Rgba c)
 static void sw_draw(void)
 {
     if (!SW.win) return;
-    if (!sw_focus) snprintf(sw_text, sizeof sw_text, "%s", g_cfg.webtext);   /* follows -webtext from the command line */
     cairo_t *cr = cairo_create(SW.img);
     col(cr, C_BG);
     cairo_paint(cr);
@@ -295,53 +307,32 @@ static void sw_draw(void)
             break;
         }
         case WK_HINT:
-            text(cr, d->x, d->y + 12, d->label, 11, 0, C_HINT, AL_LEFT);
+            text(cr, d->x, d->y + 11, d->label, 11, 0, C_EDGE, AL_LEFT);
             break;
-        case WK_RADIO: {
-            int on = (cfg_get_num(&g_cfg, d->key) != 0) == (d->val != 0);
-            cairo_new_path(cr);
-            cairo_arc(cr, d->x + 8, d->y + 12, 7.5, 0, 2 * M_PI);
-            col(cr, C_WHITE);
-            cairo_fill_preserve(cr);
-            col(cr, C_EDGE);
-            cairo_set_line_width(cr, 1);
-            cairo_stroke(cr);
-            if (on) {
-                cairo_new_path(cr);
-                cairo_arc(cr, d->x + 8, d->y + 12, 4.2, 0, 2 * M_PI);
-                col(cr, C_FILL);
-                cairo_fill(cr);
-            }
-            text(cr, d->x + 26, d->y + 17, d->label, 13, 0, C_TEXT, AL_LEFT);
-            break;
-        }
-        case WK_TEXTBOX: {
-            double avail = d->w - 16 - 20, tx = d->x + 8, base = d->y + 19;
-            rrect(cr, d->x, d->y, d->w, d->h, 4);
+        case WK_TEXT: {
+            const char *t = cfg_get_str(&g_cfg, d->key);
+            rrect(cr, d->x, d->y, d->w, d->h, 5);
             col(cr, C_WHITE);
             cairo_fill_preserve(cr);
             col(cr, sw_focus ? C_FILL : C_EDGE);
-            cairo_set_line_width(cr, sw_focus ? 1.8 : 1);
+            cairo_set_line_width(cr, sw_focus ? 2 : 1);
             cairo_stroke(cr);
             cairo_save(cr);
-            cairo_rectangle(cr, d->x + 3, d->y + 3, d->w - 6, d->h - 6);
+            cairo_rectangle(cr, d->x + 5, d->y + 2, d->w - 10, d->h - 4);
             cairo_clip(cr);
-            double caret = tx;
-            if (sw_text[0]) {
-                double tw = rich_text_width(cr, sw_text, 13, 0);
-                double x0 = tw > avail ? tx + avail - tw : tx;                 /* a long text shows its end */
-                rich_text(cr, x0, base, sw_text, 13, 0, C_TEXT);
-                caret = x0 + tw + 1;
-                text(cr, d->x + d->w - 12, d->y + 19, "\xc3\x97", 15, 0, C_HINT, AL_CENTER);   /* clear */
+            if (!*t && !sw_focus) {
+                text(cr, d->x + 8, d->y + 19, "(an ordinary web)", 12, 0, C_EDGE, AL_LEFT);
             } else {
-                rich_text(cr, tx, base, "empty = just a web", 12, 0, C_HINT);
-            }
-            if (sw_focus) {
-                col(cr, C_TEXT);
-                cairo_set_line_width(cr, 1);
-                cairo_move_to(cr, floor(caret) + 0.5, d->y + 6);
-                cairo_line_to(cr, floor(caret) + 0.5, d->y + d->h - 6);
-                cairo_stroke(cr);
+                double width = text_utf8(cr, 0, 0, t, 13, C_TEXT, 0), inner = d->w - 16, x0 = d->x + 8;
+                if (width > inner - 4) x0 -= width - (inner - 4);              /* the end stays visible */
+                double ex = text_utf8(cr, x0, d->y + 19, t, 13, C_TEXT, 1);
+                if (sw_focus) {
+                    col(cr, C_TEXT);
+                    cairo_set_line_width(cr, 1);
+                    cairo_move_to(cr, ex + 1.5, d->y + 6);
+                    cairo_line_to(cr, ex + 1.5, d->y + d->h - 6);
+                    cairo_stroke(cr);
+                }
             }
             cairo_restore(cr);
             break;
@@ -376,105 +367,6 @@ static void slider_set(const Wd *d, int mx)
 
 static void cd_open(int key);
 
-/* ---- typing into the web text box: input method (so Bengali etc. can be typed), paste, editing ---- */
-static void sw_im_open(void)
-{
-    static int tried;
-    if (!tried) {
-        tried = 1;
-        a_clipboard = XInternAtom(g_dpy, "CLIPBOARD", False);
-        a_paste = XInternAtom(g_dpy, "SPIDEREKO_PASTE", False);
-        if (XSupportsLocale() && XSetLocaleModifiers("")) sw_im = XOpenIM(g_dpy, NULL, NULL, NULL);
-    }
-    if (sw_im && SW.win && !sw_ic) {
-        sw_ic = XCreateIC(sw_im, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
-                          XNClientWindow, SW.win, XNFocusWindow, SW.win, (char *)NULL);
-        if (sw_ic) {
-            unsigned long fe = 0;
-            XGetICValues(sw_ic, XNFilterEvents, &fe, (char *)NULL);
-            XSelectInput(g_dpy, SW.win, ExposureMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
-                                            KeyPressMask | fe);
-        }
-    }
-}
-
-static void sw_text_commit(void)
-{
-    if (strcmp(sw_text, g_cfg.webtext)) app_commit_str(K_WEBTEXT, sw_text);
-}
-
-static void sw_set_focus(int f)
-{
-    f = f != 0;
-    if (f == sw_focus) return;
-    if (!f) sw_text_commit();
-    sw_focus = f;
-    if (sw_ic) { if (f) XSetICFocus(sw_ic); else XUnsetICFocus(sw_ic); }
-    sw_draw();
-}
-
-static void sw_close(void)
-{
-    sw_text_commit();
-    if (sw_ic) { XDestroyIC(sw_ic); sw_ic = NULL; }
-    sw_focus = 0;
-    sw_drag = -1;
-    win_close(&SW);
-}
-
-static void sw_insert(const char *src, size_t n, int latin1)      /* append typed / pasted text */
-{
-    char out[4 * 128 + 8];
-    size_t o = 0;
-    for (size_t i = 0; i < n && o + 4 < sizeof out; i++) {
-        unsigned char c = (unsigned char)src[i];
-        if (c < 0x20 || c == 0x7f) c = ' ';                             /* newlines, tabs: a blank */
-        if (latin1 && c >= 0x80) { out[o++] = (char)(0xC0 | (c >> 6)); out[o++] = (char)(0x80 | (c & 0x3F)); }
-        else out[o++] = (char)c;
-    }
-    out[o] = 0;
-    if (!o || !utf8_valid(out)) return;
-    size_t len = strlen(sw_text), room = WEBTEXT_MAX - 1 - len;
-    if (o > room) {
-        o = room;
-        while (o && ((unsigned char)out[o] & 0xC0) == 0x80) o--;         /* never cut a character in half */
-    }
-    memcpy(sw_text + len, out, o);
-    sw_text[len + o] = 0;
-}
-
-static void sw_paste(Atom selection)
-{
-    if (SW.win) XConvertSelection(g_dpy, selection, g_utf8, a_paste, SW.win, CurrentTime);
-}
-
-static void sw_key(XKeyEvent *ke)
-{
-    char buf[64];
-    KeySym ks = NoSymbol;
-    Status st = 0;
-    int n, utf8 = 0;
-    if (sw_ic) {
-        n = Xutf8LookupString(sw_ic, ke, buf, sizeof buf - 1, &ks, &st);
-        if (st != XLookupChars && st != XLookupBoth) n = 0;
-        utf8 = 1;
-    } else {
-        n = XLookupString(ke, buf, sizeof buf - 1, &ks, NULL);
-    }
-    if (n < 0) n = 0;
-    buf[n] = 0;
-    int ctrl = (ke->state & ControlMask) != 0, shift = (ke->state & ShiftMask) != 0;
-    if (ks == XK_Escape) { snprintf(sw_text, sizeof sw_text, "%s", g_cfg.webtext); sw_set_focus(0); return; }
-    if (ks == XK_Return || ks == XK_KP_Enter) { sw_set_focus(0); return; }
-    if (ks == XK_BackSpace) sw_text[utf8_prev(sw_text, strlen(sw_text))] = 0;
-    else if (ctrl && (ks == XK_v || ks == XK_V)) { sw_paste(a_clipboard); return; }
-    else if (shift && ks == XK_Insert) { sw_paste(XA_PRIMARY); return; }
-    else if (ctrl && (ks == XK_u || ks == XK_U)) sw_text[0] = 0;
-    else if (n > 0 && !ctrl) sw_insert(buf, (size_t)n, !utf8);
-    else return;
-    sw_draw();
-}
-
 void ui_open_settings(void)
 {
     if (SW.win) {
@@ -483,16 +375,79 @@ void ui_open_settings(void)
         return;
     }
     int h = sw_layout();
-    snprintf(sw_text, sizeof sw_text, "%s", g_cfg.webtext);
+    win_open(&SW, SW_W, h, "Spidereko Advance settings");
     sw_focus = 0;
-    win_open(&SW, SW_W, h, "Spidereko settings");
-    sw_im_open();
+    sw_ic = g_xim ? XCreateIC(g_xim, XNInputStyle, XIMPreeditNothing | XIMStatusNothing, XNClientWindow, SW.win,
+                              XNFocusWindow, SW.win, NULL) : NULL;
+    if (sw_ic) XSetICFocus(sw_ic);
     sw_draw();
 }
 
 void ui_refresh(void)
 {
     sw_draw();
+}
+
+static void sw_close(void)
+{
+    if (sw_ic) XDestroyIC(sw_ic);
+    sw_ic = NULL;
+    sw_focus = 0;
+    sw_drag = -1;
+    win_close(&SW);
+}
+
+/* the web text, edited: add UTF-8 text at the end (control characters are dropped) */
+static void web_text_add(const char *s, size_t len)
+{
+    char nt[WEBTEXT_BYTES * 2];
+    size_t cur = strlen(g_cfg.webtext);
+    if (cur >= WEBTEXT_BYTES) return;
+    memcpy(nt, g_cfg.webtext, cur);
+    size_t o = cur;
+    const char *end = s + len;
+    while (s < end) {
+        const char *st = s;
+        int cp = utf8_next(&s);
+        if (cp <= 0) break;                                      /* bad UTF-8 or a 0 byte: stop here */
+        if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0) || cp == 0x2028 || cp == 0x2029) {
+            if (cp == '\n' || cp == '\t') cp = ' ';               /* a pasted line break becomes a space */
+            else continue;
+            if (o + 1 >= sizeof nt) break;
+            nt[o++] = ' ';
+            continue;
+        }
+        size_t l = (size_t)(s - st);
+        if (o + l >= sizeof nt) break;
+        memcpy(nt + o, st, l);
+        o += l;
+    }
+    nt[o] = 0;
+    while (!text_valid(nt) && o > cur) {                          /* too long: keep as much as fits */
+        do o--; while (o > cur && (nt[o] & 0xC0) == 0x80);
+        nt[o] = 0;
+    }
+    if (o > cur && text_valid(nt)) app_commit_str(K_WEBTEXT, nt);
+}
+
+static void web_text_backspace(void)
+{
+    char nt[WEBTEXT_BYTES];
+    size_t o = strlen(g_cfg.webtext);
+    if (!o || o >= sizeof nt) return;
+    memcpy(nt, g_cfg.webtext, o);
+    do o--; while (o > 0 && (nt[o] & 0xC0) == 0x80);              /* one whole character */
+    nt[o] = 0;
+    app_commit_str(K_WEBTEXT, nt);
+}
+
+static void sw_paste(Time t)
+{
+    if (!a_clipboard) {
+        a_clipboard = XInternAtom(g_dpy, "CLIPBOARD", False);
+        a_paste = XInternAtom(g_dpy, "SPIDEREKO_PASTE", False);
+    }
+    XConvertSelection(g_dpy, a_clipboard, g_utf8, a_paste, SW.win, t);
 }
 
 static void sw_event(XEvent *ev)
@@ -502,60 +457,81 @@ static void sw_event(XEvent *ev)
     case Expose:
         if (!ev->xexpose.count) sw_draw();
         break;
-    case KeyPress:
-        if (sw_focus) sw_key(&ev->xkey);
-        else if (XLookupKeysym(&ev->xkey, 0) == XK_Escape) sw_close();
-        break;
-    case SelectionNotify:                                         /* the answer to a paste request */
-        if (ev->xselection.property != None && SW.win) {
+    case SelectionNotify:                                         /* the answer to Ctrl+V */
+        if (ev->xselection.property == a_paste && a_paste) {
             Atom type;
             int fmt;
-            unsigned long n, after;
+            unsigned long n, left;
             unsigned char *data = NULL;
-            if (XGetWindowProperty(g_dpy, SW.win, ev->xselection.property, 0, 256, True, AnyPropertyType, &type, &fmt,
-                                   &n, &after, &data) == Success && data) {
-                if (fmt == 8 && sw_focus && (type == g_utf8 || type == XA_STRING))
-                    sw_insert((const char *)data, n, type == XA_STRING);
+            if (XGetWindowProperty(g_dpy, SW.win, a_paste, 0, 256, True, AnyPropertyType, &type, &fmt, &n, &left, &data) == Success && data) {
+                if (fmt == 8 && sw_focus) web_text_add((const char *)data, n);
                 XFree(data);
-                sw_draw();
             }
         }
         break;
-    case ButtonPress:
-        if (ev->xbutton.button != Button1 && ev->xbutton.button != Button2) break;
-        {
-            int bx = ev->xbutton.x, by = ev->xbutton.y, on_box = 0;
-            for (int i = 0; i < nwd; i++)
-                if (wd[i].kind == WK_TEXTBOX && bx >= wd[i].x && bx < wd[i].x + wd[i].w && by >= wd[i].y && by < wd[i].y + wd[i].h) {
-                    on_box = 1;
-                    if (bx >= wd[i].x + wd[i].w - 22 && sw_text[0] && ev->xbutton.button == Button1) sw_text[0] = 0;   /* the clear mark */
-                    sw_set_focus(1);
-                    if (ev->xbutton.button == Button2) sw_paste(XA_PRIMARY);
-                    sw_draw();
-                }
-            if (on_box) break;
-            if (sw_focus) sw_set_focus(0);                          /* a click anywhere else: apply what was typed */
+    case KeyPress: {
+        KeySym ks = NoSymbol;
+        char buf[64];
+        int n;
+        Status st = 0;
+        if (sw_ic) {
+            n = Xutf8LookupString(sw_ic, &ev->xkey, buf, sizeof buf - 1, &ks, &st);
+            if (st == XBufferOverflow || st == XLookupNone || st == XLookupKeySym) n = 0;
+        } else {
+            n = XLookupString(&ev->xkey, buf, sizeof buf - 1, &ks, NULL);
         }
+        if (n < 0) n = 0;
+        buf[n] = 0;
+        if (ks == NoSymbol) ks = XLookupKeysym(&ev->xkey, 0);
+        int ctrl = (ev->xkey.state & ControlMask) != 0;
+        if (ks == XK_Escape) { sw_close(); return; }
+        if (!sw_focus) break;
+        if (ctrl && (ks == XK_v || ks == XK_V)) sw_paste(ev->xkey.time);
+        else if (ctrl && (ks == XK_u || ks == XK_U)) app_commit_str(K_WEBTEXT, "");
+        else if (ks == XK_BackSpace) web_text_backspace();
+        else if (ks == XK_Return || ks == XK_KP_Enter) { sw_focus = 0; sw_draw(); }
+        else if (!ctrl && n > 0) {
+            if (sw_ic) web_text_add(buf, (size_t)n);
+            else {                                                /* no input method: Latin-1 -> UTF-8 */
+                char u8[128];
+                size_t o = 0;
+                for (int i = 0; i < n && o + 2 < sizeof u8; i++) {
+                    unsigned char c = (unsigned char)buf[i];
+                    if (c < 0x80) u8[o++] = (char)c;
+                    else { u8[o++] = (char)(0xC0 | (c >> 6)); u8[o++] = (char)(0x80 | (c & 0x3F)); }
+                }
+                u8[o] = 0;
+                web_text_add(u8, o);
+            }
+        }
+        break;
+    }
+    case ButtonPress:
         if (ev->xbutton.button != Button1) break;
+        {
+            int was = sw_focus;
+            sw_focus = 0;                                         /* a click anywhere else leaves the text field */
+            if (was) sw_draw();
+        }
         for (int i = 0; i < nwd; i++) {
             const Wd *d = &wd[i];
             int x = ev->xbutton.x, y = ev->xbutton.y;
             int hit = x >= d->x - (d->kind == WK_SLIDER ? 10 : 0) && x < d->x + d->w + (d->kind == WK_SLIDER ? 10 : 0) &&
                       y >= d->y && y < d->y + d->h;
             if (!hit) continue;
-            if (d->kind == WK_RADIO) {
-                app_commit_num(d->key, d->val);
-            } else if (d->kind == WK_CHECK) {
+            if (d->kind == WK_CHECK) {
                 if (d->key == K_ENABLED) app_toggle_enabled();
                 else app_commit_num(d->key, cfg_get_num(&g_cfg, d->key) ? 0 : 1);
             } else if (d->kind == WK_SLIDER) {
                 sw_drag = i;
                 slider_set(d, x);
+            } else if (d->kind == WK_TEXT) {
+                sw_focus = 1;
+                sw_draw();
             } else if (d->kind == WK_COLOR) {
                 cd_open(d->key);
             } else if (d->kind == WK_BUTTON) {
                 if (d->key == 0) app_reset_defaults();
-                else if (d->key == 2) sw_text_commit();                   /* "Set" */
                 else { sw_close(); return; }
             }
             break;

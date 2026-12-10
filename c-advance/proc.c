@@ -174,7 +174,7 @@ static const char *DESKTOP_ENTRY =
     "[Desktop Entry]\n"
     "Type=Application\n"
     "Name=Spidereko Advance\n"
-    "Comment=A spider chases your mouse pointer around the desktop - and weaves webs\n"
+    "Comment=A spider chases your mouse pointer around the desktop\n"
     "Exec=%1$s -settings\n"
     "Icon=%2$s\n"
     "Terminal=false\n"
@@ -295,7 +295,7 @@ int install_self(void)
 
     char src[PATH_MAX], dst[PATH_MAX];
     ssize_t n = readlink("/proc/self/exe", src, sizeof src - 1);
-    if (n <= 0) { fprintf(stderr, "spidereko: cannot find my own program file\n"); return 1; }
+    if (n <= 0) { fprintf(stderr, "spidereko-advance: cannot find my own program file\n"); return 1; }
     src[n] = 0;
     /* Running from inside a portable AppImage: the program file in /proc/self/exe lives in the temporary
      * mount and cannot work alone (its libraries are in the image), so install the AppImage file itself. */
@@ -307,14 +307,14 @@ int install_self(void)
     }
     if (!realpath(p.bin, dst) || strcmp(src, dst)) {
         if (copy_program(src, p.bin)) {
-            fprintf(stderr, "spidereko: cannot write %s: %s\n", p.bin, strerror(errno));
+            fprintf(stderr, "spidereko-advance: cannot write %s: %s\n", p.bin, strerror(errno));
             return 1;
         }
     }
     char *svg = icon_svg(0);
     int bad = write_text(p.svg, svg);
     free(svg);
-    if (bad) { fprintf(stderr, "spidereko: cannot write %s: %s\n", p.svg, strerror(errno)); return 1; }
+    if (bad) { fprintf(stderr, "spidereko-advance: cannot write %s: %s\n", p.svg, strerror(errno)); return 1; }
     int png_ok = 1;
     for (int i = 0; i < 3; i++) png_ok &= save_icon_png(p.png[i], PNG_SIZES[i], 0);
     if (!png_ok) printf("Note: PNG icons not written; using the SVG icon only.\n");
@@ -322,12 +322,12 @@ int install_self(void)
 
     char entry[4096];
     snprintf(entry, sizeof entry, DESKTOP_ENTRY, p.bin, icon_ref);
-    if (write_text(p.desktop, entry)) { fprintf(stderr, "spidereko: cannot write %s: %s\n", p.desktop, strerror(errno)); return 1; }
+    if (write_text(p.desktop, entry)) { fprintf(stderr, "spidereko-advance: cannot write %s: %s\n", p.desktop, strerror(errno)); return 1; }
     refresh_caches(&p);
 
     printf("Installed: %s\n", p.bin);
     printf("App icon: %s\n", icon_ref);
-    printf("App menu entry: Spidereko   (click = settings window, right-click = Start / Stop)\n");
+    printf("App menu entry: Spidereko Advance   (click = settings window, right-click = Start / Stop)\n");
     printf("If the icon is still blank in the app menu, log out and in once.\n");
     char bindir[PATH_MAX];
     snprintf(bindir, sizeof bindir, "%s", p.bin);
@@ -339,8 +339,8 @@ int install_self(void)
         for (char *d = strtok_r(copy, ":", &save); d; d = strtok_r(NULL, ":", &save)) on_path |= !strcmp(d, bindir);
         free(copy);
     }
-    if (!on_path) printf("Note: add %s to your PATH to run 'spidereko' in a terminal.\n", bindir);
-    printf("Run it:  spidereko        Stop it:  spidereko -stop        Remove it:  spidereko -uninstall\n");
+    if (!on_path) printf("Note: add %s to your PATH to run 'spidereko-advance' in a terminal.\n", bindir);
+    printf("Run it:  spidereko-advance        Stop it:  spidereko-advance -stop        Remove it:  spidereko-advance -uninstall\n");
     return 0;
 }
 

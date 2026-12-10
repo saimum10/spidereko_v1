@@ -61,9 +61,9 @@ double cfg_get_num(const Cfg *c, int key)
     return 0;
 }
 
-static char *color_field(Cfg *c, int key)          /* the text field behind a colour or text key */
+static char *color_field(Cfg *c, int key)
 {
-    return key == K_WEBTEXT ? c->webtext : key == K_FG ? c->fg : key == K_BG ? c->bg : c->accent;
+    return key == K_FG ? c->fg : key == K_BG ? c->bg : key == K_WEBTEXT ? c->webtext : c->accent;
 }
 
 const char *cfg_get_str(const Cfg *c, int key)
@@ -104,44 +104,11 @@ int cfg_set_num(Cfg *c, int key, double v, char *err, size_t en)
     return 0;
 }
 
-int utf8_valid(const char *s)
-{
-    const unsigned char *p = (const unsigned char *)s;
-    while (*p) {
-        int n;
-        if (*p < 0x80) n = 0;
-        else if (*p >= 0xC2 && *p <= 0xDF) n = 1;
-        else if (*p >= 0xE0 && *p <= 0xEF) n = 2;
-        else if (*p >= 0xF0 && *p <= 0xF4) n = 3;
-        else return 0;
-        for (int i = 1; i <= n; i++)
-            if ((p[i] & 0xC0) != 0x80) return 0;
-        p += n + 1;
-    }
-    return 1;
-}
-
-size_t utf8_prev(const char *s, size_t len)
-{
-    if (!len) return 0;
-    size_t i = len - 1;
-    while (i > 0 && ((unsigned char)s[i] & 0xC0) == 0x80) i--;
-    return i;
-}
-
-static int text_valid(const char *s)               /* the web text: valid UTF-8, no control characters, fits */
-{
-    if (!s || strlen(s) >= WEBTEXT_MAX || !utf8_valid(s)) return 0;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
-        if (*p < 0x20 || *p == 0x7f) return 0;
-    return 1;
-}
-
 int cfg_set_str(Cfg *c, int key, const char *s, char *err, size_t en)
 {
     if (key_kind(key) == KIND_TEXT) {
         if (!text_valid(s)) {
-            snprintf(err, en, "is not valid text (at most %d bytes of UTF-8, no control characters)", WEBTEXT_MAX - 1);
+            snprintf(err, en, "is not valid text (at most %d characters, no control characters)", WEBTEXT_CHARS);
             return -1;
         }
         strcpy(c->webtext, s);
@@ -260,7 +227,7 @@ const char *config_path(void)
 }
 
 enum { JV_NONE, JV_BOOL, JV_NUM, JV_STR };
-typedef struct { int type; double num; char str[128]; } JVal;
+typedef struct { int type; double num; char str[256]; } JVal;
 
 static void skip_ws(const char **p)
 {
@@ -375,34 +342,30 @@ static int mkdir_p(const char *path)
 int cfg_save(const Cfg *c)
 {
     const char *path = config_path();
-    char dir[1024], tmp[1100], a[40], b[40], d[40], e[40], wt[2 * WEBTEXT_MAX];
+    char dir[1024], tmp[1100], a[40], b[40], d[40], e[40], esc[2 * WEBTEXT_BYTES], *eo = esc;
     snprintf(dir, sizeof dir, "%s", path);
     char *slash = strrchr(dir, '/');
     if (slash) { *slash = 0; if (mkdir_p(dir)) return -1; }
     snprintf(tmp, sizeof tmp, "%s.%d.tmp", path, (int)getpid());    /* own temp name: writers never share one */
     FILE *f = fopen(tmp, "w");
     if (!f) return -1;
+    for (const char *t = c->webtext; *t && eo < esc + sizeof esc - 2; t++) {      /* JSON string: escape " and \ */
+        if (*t == '"' || *t == '\\') *eo++ = '\\';
+        *eo++ = *t;
+    }
+    *eo = 0;
     fmt_double(a, sizeof a, c->speed);
     fmt_double(b, sizeof b, c->idle);
     fmt_double(d, sizeof d, c->size);
     fmt_double(e, sizeof e, c->lift);
-    {                                                          /* the web text as a JSON string (UTF-8 stays as it is) */
-        size_t n = 0;
-        for (const char *q = c->webtext; *q && n + 3 < sizeof wt; q++) {
-            if (*q == '"' || *q == '\\') wt[n++] = '\\';
-            wt[n++] = *q;
-        }
-        wt[n] = 0;
-    }
     fprintf(f,
             "{\n"
             "  \"enabled\": %s,\n  \"speed\": %s,\n  \"idle\": %s,\n  \"size\": %s,\n  \"lift\": %s,\n"
             "  \"fg\": \"%s\",\n  \"bg\": \"%s\",\n  \"accent\": \"%s\",\n  \"fps\": %d,\n"
-            "  \"tofocus\": %s,\n  \"shadow\": %s,\n  \"hidefs\": %s,\n"
-            "  \"web\": %s,\n  \"webtext\": \"%s\"\n}\n",
+            "  \"tofocus\": %s,\n  \"shadow\": %s,\n  \"hidefs\": %s,\n  \"web\": %s,\n  \"webtext\": \"%s\"\n}\n",
             c->enabled ? "true" : "false", a, b, d, e, c->fg, c->bg, c->accent, c->fps,
             c->tofocus ? "true" : "false", c->shadow ? "true" : "false", c->hidefs ? "true" : "false",
-            c->web ? "true" : "false", wt);
+            c->web ? "true" : "false", esc);
     int bad = ferror(f);
     if (fclose(f)) bad = 1;
     if (bad || rename(tmp, path)) {                         /* atomic: a reader never sees half a file */
