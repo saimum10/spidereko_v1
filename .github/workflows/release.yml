@@ -1,0 +1,649 @@
+name: Build packages & draft release
+
+# Builds all versions of Spidereko and puts the files in a DRAFT release:
+#
+#   C version       ->  spidereko-c-<ver>-x86_64.AppImage   (portable, double-click)
+#                       spidereko_<ver>_amd64.deb            (installer)
+#   C Advance       ->  spidereko-advance-<ver>-x86_64.AppImage   (same, plus the web-weaving mode)
+#                       spidereko-advance_<ver>_amd64.deb         (installs next to the normal one)
+#   Python version  ->  spidereko-python-<ver>-x86_64.AppImage
+#                       spidereko-python_<ver>_all.deb
+#                       SHA256SUMS.txt
+#
+# Start it by hand: Actions tab -> "Build packages & draft release" -> Run workflow -> type the version
+# (for example 1.0.0; the release tag becomes v1.0.0). No tag has to be pushed first: the tag is created
+# when you press "Publish release". Nothing is published automatically.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, for example 1.0.0 (release tag will be v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  # ------------------------------------------------------------------------------------------
+  meta:
+    name: Version
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        env:
+          RAW_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${RAW_VERSION#v}"
+          if ! [[ "$version" =~ ^[0-9][0-9A-Za-z.+~-]*$ ]]; then
+            echo "::error::'$RAW_VERSION' is not a usable version. Use something like 1.2.3"
+            exit 1
+          fi
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  # ------------------------------------------------------------------------------------------
+  build-c:
+    name: C version (AppImage + deb)
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      APPIMAGE_EXTRACT_AND_RUN: "1"          # no FUSE on the runner
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config dpkg-dev binutils curl desktop-file-utils xvfb xauth librsvg2-bin \
+            libx11-dev libxext-dev libxrandr-dev libcairo2-dev
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          make -C c
+          strip --strip-unneeded c/spidereko
+          c/spidereko -h > /dev/null
+          mkdir -p dist build
+
+      - name: Shared files (menu entry, smoke test)
+        run: |
+          set -euo pipefail
+          cat > build/spidereko.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Spidereko
+          Comment=A spider chases your mouse pointer around the desktop
+          Exec=spidereko -settings
+          Icon=spidereko
+          Terminal=false
+          Categories=Utility;Game;
+          Keywords=spider;pointer;mouse;oneko;
+          Actions=Settings;Start;Stop;
+
+          [Desktop Action Settings]
+          Name=Settings
+          Exec=spidereko -settings
+
+          [Desktop Action Start]
+          Name=Start spider
+          Exec=spidereko
+
+          [Desktop Action Stop]
+          Name=Stop spider
+          Exec=spidereko -stop
+          EOF
+          desktop-file-validate build/spidereko.desktop
+
+          # smoke.sh <program>: start the spider in a virtual X server, check that it stays alive, stop it with -stop
+          cat > build/smoke.sh <<'EOF'
+          #!/usr/bin/env bash
+          prog="$1"
+          "$prog" -h > /dev/null || { echo "::error::'$prog -h' failed"; exit 1; }
+          xvfb-run -a bash -c '
+            prog="$1"
+            "$prog" & pid=$!
+            sleep 6
+            if ! kill -0 "$pid" 2>/dev/null; then echo "::error::the spider exited right after it started"; exit 1; fi
+            "$prog" -stop
+            for _ in $(seq 1 15); do
+              if ! kill -0 "$pid" 2>/dev/null; then echo "OK: started, ran, stopped"; exit 0; fi
+              sleep 1
+            done
+            echo "::error::-stop did not end the spider"; kill "$pid" 2>/dev/null; exit 1
+          ' _ "$prog"
+          EOF
+          chmod +x build/smoke.sh
+
+      # ---- portable app ---------------------------------------------------------------------
+      - name: Build AppImage (portable)
+        run: |
+          set -euo pipefail
+          appdir="$PWD/build/AppDir-c"
+          mkdir -p "$appdir/usr/bin"
+          install -m755 c/spidereko "$appdir/usr/bin/spidereko"
+
+          curl -fsSL -o build/linuxdeploy \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          curl -fsSL -o build/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x build/linuxdeploy build/appimagetool
+
+          # copies the program's libraries (cairo, pixman, Xrandr, ...) into the AppDir and sets the rpath
+          build/linuxdeploy --appdir "$appdir" \
+            --executable "$appdir/usr/bin/spidereko" \
+            --desktop-file build/spidereko.desktop \
+            --icon-file assets/spidereko.svg
+
+          readelf -d "$appdir/usr/bin/spidereko" | grep -E 'RPATH|RUNPATH'
+          readelf -d "$appdir/usr/bin/spidereko" | grep -Eq '(RPATH|RUNPATH).*\$ORIGIN/\.\./lib' \
+            || { echo "::error::linuxdeploy did not set the library path of the program"; exit 1; }
+          ls "$appdir/usr/lib"
+
+          # appimagetool wants a PNG icon in the top folder (it makes .DirIcon from it)
+          rsvg-convert -w 256 -h 256 assets/spidereko.svg -o "$appdir/spidereko.png"
+          install -Dm644 "$appdir/spidereko.png" "$appdir/usr/share/icons/hicolor/256x256/apps/spidereko.png"
+          ln -sf spidereko.png "$appdir/.DirIcon"
+
+          # our own AppRun (instead of linuxdeploy's symlink) so the process is still called "spidereko"
+          rm -f "$appdir/AppRun"
+          cat > "$appdir/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/spidereko" "$@"
+          EOF
+          chmod +x "$appdir/AppRun"
+
+          ARCH=x86_64 build/appimagetool -n "$appdir" "dist/spidereko-c-${VERSION}-x86_64.AppImage"
+          ls -lh dist
+
+      - name: Test AppImage
+        run: build/smoke.sh "$PWD/dist/spidereko-c-${VERSION}-x86_64.AppImage"
+
+      # ---- deb ------------------------------------------------------------------------------
+      - name: Build .deb
+        env:
+          MAINTAINER: ${{ github.repository_owner }} <${{ github.repository_owner }}@users.noreply.github.com>
+          HOMEPAGE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          root="$PWD/build/deb-c"
+          install -Dm755 c/spidereko                "$root/usr/bin/spidereko"
+          install -Dm644 build/spidereko.desktop    "$root/usr/share/applications/spidereko.desktop"
+          install -Dm644 assets/spidereko.svg       "$root/usr/share/icons/hicolor/scalable/apps/spidereko.svg"
+          install -Dm644 LICENSE.txt                "$root/usr/share/doc/spidereko/copyright"
+
+          # let dpkg work out which library packages the compiled program needs
+          shl="$(mktemp -d)"; mkdir "$shl/debian"
+          printf 'Source: spidereko\n\nPackage: spidereko\nArchitecture: any\n' > "$shl/debian/control"
+          deps="$(cd "$shl" && dpkg-shlibdeps -O -e "$root/usr/bin/spidereko" 2>/dev/null | sed -n 's/^shlibs:Depends=//p')"
+          if [ -z "$deps" ]; then
+            echo "::warning::dpkg-shlibdeps gave nothing; using the default dependency list"
+            deps="libc6, libcairo2, libx11-6, libxext6, libxrandr2"
+          fi
+          echo "Depends: $deps"
+
+          mkdir -p "$root/DEBIAN"
+          cat > "$root/DEBIAN/control" <<EOF
+          Package: spidereko
+          Version: ${VERSION}
+          Architecture: $(dpkg --print-architecture)
+          Maintainer: ${MAINTAINER}
+          Section: x11
+          Priority: optional
+          Homepage: ${HOMEPAGE}
+          Installed-Size: $(du -sk "$root/usr" | cut -f1)
+          Depends: ${deps}
+          Conflicts: spidereko-python
+          Replaces: spidereko-python
+          Description: A spider that chases your mouse pointer around the desktop
+           Like oneko, but a spider: eight inverse-kinematics legs, it sits just
+           above the pointer and falls asleep when you stop moving.
+           This is the C version (Xlib + Cairo). Needs an X11 session.
+          EOF
+          find "$root" -type d -exec chmod 755 {} +
+          dpkg-deb --root-owner-group -Zxz --build "$root" "dist/spidereko_${VERSION}_$(dpkg --print-architecture).deb"
+          dpkg-deb --info dist/spidereko_*.deb
+
+      - name: Test .deb
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y ./dist/spidereko_*.deb
+          dpkg -L spidereko
+          build/smoke.sh spidereko
+          sudo apt-get remove -y spidereko
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: c-packages
+          path: dist/*
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------------------------------
+  build-c-advance:
+    name: C Advance version (AppImage + deb)
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      APPIMAGE_EXTRACT_AND_RUN: "1"          # no FUSE on the runner
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config dpkg-dev binutils curl desktop-file-utils xvfb xauth librsvg2-bin \
+            libx11-dev libxext-dev libxrandr-dev libcairo2-dev
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          make -C c-advance
+          strip --strip-unneeded c-advance/spidereko-advance
+          c-advance/spidereko-advance -h > /dev/null
+          mkdir -p dist build
+
+      - name: Shared files (menu entry, smoke test)
+        run: |
+          set -euo pipefail
+          cat > build/spidereko-advance.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Spidereko Advance
+          Comment=A spider chases your mouse pointer around the desktop - and weaves a web when you stop
+          Exec=spidereko-advance -settings
+          Icon=spidereko-advance
+          Terminal=false
+          Categories=Utility;Game;
+          Keywords=spider;pointer;mouse;oneko;web;
+          Actions=Settings;Start;Stop;
+
+          [Desktop Action Settings]
+          Name=Settings
+          Exec=spidereko-advance -settings
+
+          [Desktop Action Start]
+          Name=Start spider
+          Exec=spidereko-advance
+
+          [Desktop Action Stop]
+          Name=Stop spider
+          Exec=spidereko-advance -stop
+          EOF
+          desktop-file-validate build/spidereko-advance.desktop
+
+          # smoke.sh <program>: start the spider (weaving a web) in a virtual X server, check that it stays alive, stop it with -stop
+          cat > build/smoke.sh <<'EOF'
+          #!/usr/bin/env bash
+          prog="$1"
+          "$prog" -h > /dev/null || { echo "::error::'$prog -h' failed"; exit 1; }
+          xvfb-run -a bash -c '
+            prog="$1"
+            "$prog" -web -idle 0.3 -webtext "CI test" & pid=$!
+            sleep 9                       # long enough to start weaving the text
+            if ! kill -0 "$pid" 2>/dev/null; then echo "::error::the spider exited right after it started"; exit 1; fi
+            "$prog" -stop
+            for _ in $(seq 1 15); do
+              if ! kill -0 "$pid" 2>/dev/null; then echo "OK: started, ran, stopped"; exit 0; fi
+              sleep 1
+            done
+            echo "::error::-stop did not end the spider"; kill "$pid" 2>/dev/null; exit 1
+          ' _ "$prog"
+          EOF
+          chmod +x build/smoke.sh
+
+      # ---- portable app ---------------------------------------------------------------------
+      - name: Build AppImage (portable)
+        run: |
+          set -euo pipefail
+          appdir="$PWD/build/AppDir-c"
+          mkdir -p "$appdir/usr/bin"
+          install -m755 c-advance/spidereko-advance "$appdir/usr/bin/spidereko-advance"
+
+          curl -fsSL -o build/linuxdeploy \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          curl -fsSL -o build/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x build/linuxdeploy build/appimagetool
+
+          # copies the program's libraries (cairo, pixman, Xrandr, ...) into the AppDir and sets the rpath
+          build/linuxdeploy --appdir "$appdir" \
+            --executable "$appdir/usr/bin/spidereko-advance" \
+            --desktop-file build/spidereko-advance.desktop \
+            --icon-file assets/spidereko-advance.svg
+
+          readelf -d "$appdir/usr/bin/spidereko-advance" | grep -E 'RPATH|RUNPATH'
+          readelf -d "$appdir/usr/bin/spidereko-advance" | grep -Eq '(RPATH|RUNPATH).*\$ORIGIN/\.\./lib' \
+            || { echo "::error::linuxdeploy did not set the library path of the program"; exit 1; }
+          ls "$appdir/usr/lib"
+
+          # appimagetool wants a PNG icon in the top folder (it makes .DirIcon from it)
+          rsvg-convert -w 256 -h 256 assets/spidereko-advance.svg -o "$appdir/spidereko-advance.png"
+          install -Dm644 "$appdir/spidereko-advance.png" "$appdir/usr/share/icons/hicolor/256x256/apps/spidereko-advance.png"
+          ln -sf spidereko-advance.png "$appdir/.DirIcon"
+
+          # our own AppRun (instead of linuxdeploy's symlink) so the process is still called "spidereko-advance"
+          rm -f "$appdir/AppRun"
+          cat > "$appdir/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/spidereko-advance" "$@"
+          EOF
+          chmod +x "$appdir/AppRun"
+
+          ARCH=x86_64 build/appimagetool -n "$appdir" "dist/spidereko-advance-${VERSION}-x86_64.AppImage"
+          ls -lh dist
+
+      - name: Test AppImage
+        run: build/smoke.sh "$PWD/dist/spidereko-advance-${VERSION}-x86_64.AppImage"
+
+      # ---- deb ------------------------------------------------------------------------------
+      - name: Build .deb
+        env:
+          MAINTAINER: ${{ github.repository_owner }} <${{ github.repository_owner }}@users.noreply.github.com>
+          HOMEPAGE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          root="$PWD/build/deb-c"
+          install -Dm755 c-advance/spidereko-advance "$root/usr/bin/spidereko-advance"
+          install -Dm644 build/spidereko-advance.desktop    "$root/usr/share/applications/spidereko-advance.desktop"
+          install -Dm644 assets/spidereko-advance.svg       "$root/usr/share/icons/hicolor/scalable/apps/spidereko-advance.svg"
+          install -Dm644 LICENSE.txt                "$root/usr/share/doc/spidereko-advance/copyright"
+
+          # let dpkg work out which library packages the compiled program needs
+          shl="$(mktemp -d)"; mkdir "$shl/debian"
+          printf 'Source: spidereko-advance\n\nPackage: spidereko-advance\nArchitecture: any\n' > "$shl/debian/control"
+          deps="$(cd "$shl" && dpkg-shlibdeps -O -e "$root/usr/bin/spidereko-advance" 2>/dev/null | sed -n 's/^shlibs:Depends=//p')"
+          if [ -z "$deps" ]; then
+            echo "::warning::dpkg-shlibdeps gave nothing; using the default dependency list"
+            deps="libc6, libcairo2, libx11-6, libxext6, libxrandr2"
+          fi
+          echo "Depends: $deps"
+
+          mkdir -p "$root/DEBIAN"
+          cat > "$root/DEBIAN/control" <<EOF
+          Package: spidereko-advance
+          Version: ${VERSION}
+          Architecture: $(dpkg --print-architecture)
+          Maintainer: ${MAINTAINER}
+          Section: x11
+          Priority: optional
+          Homepage: ${HOMEPAGE}
+          Installed-Size: $(du -sk "$root/usr" | cut -f1)
+          Depends: ${deps}
+          Description: A spider that chases your mouse pointer - and weaves a web
+           Like oneko, but a spider: eight inverse-kinematics legs, it sits just
+           above the pointer. Instead of sleeping it can weave a web, or write
+           a text of your choice with web threads.
+           This is the C "Advance" version (Xlib + Cairo); it installs next to
+           the normal spidereko package. Needs an X11 session.
+          EOF
+          find "$root" -type d -exec chmod 755 {} +
+          dpkg-deb --root-owner-group -Zxz --build "$root" "dist/spidereko-advance_${VERSION}_$(dpkg --print-architecture).deb"
+          dpkg-deb --info dist/spidereko-advance_*.deb
+
+      - name: Test .deb
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y ./dist/spidereko-advance_*.deb
+          dpkg -L spidereko-advance
+          build/smoke.sh spidereko-advance
+          sudo apt-get remove -y spidereko-advance
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: c-advance-packages
+          path: dist/*
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------------------------------
+  build-python:
+    name: Python version (AppImage + deb)
+    needs: meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          # the xcb libraries are what Qt's "xcb" platform plugin needs; PyInstaller copies them into the portable app
+          sudo apt-get install -y --no-install-recommends \
+            curl desktop-file-utils xvfb xauth librsvg2-bin python3-venv binutils \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
+            libxcb-shape0 libxcb-sync1 libxcb-xfixes0 libxcb-xinerama0 libxcb-xinput0 libxcb-xkb1 \
+            libxkbcommon-x11-0 libxkbcommon0 libx11-xcb1 libegl1 libgl1 libfontconfig1 libdbus-1-3
+          mkdir -p dist build
+
+      - name: Shared files (menu entry, smoke test)
+        run: |
+          set -euo pipefail
+          cat > build/spidereko.desktop <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Spidereko
+          Comment=A spider chases your mouse pointer around the desktop
+          Exec=spidereko -settings
+          Icon=spidereko
+          Terminal=false
+          Categories=Utility;Game;
+          Keywords=spider;pointer;mouse;oneko;
+          Actions=Settings;Start;Stop;
+
+          [Desktop Action Settings]
+          Name=Settings
+          Exec=spidereko -settings
+
+          [Desktop Action Start]
+          Name=Start spider
+          Exec=spidereko
+
+          [Desktop Action Stop]
+          Name=Stop spider
+          Exec=spidereko -stop
+          EOF
+          desktop-file-validate build/spidereko.desktop
+
+          cat > build/smoke.sh <<'EOF'
+          #!/usr/bin/env bash
+          prog="$1"
+          "$prog" -h > /dev/null || { echo "::error::'$prog -h' failed"; exit 1; }
+          xvfb-run -a bash -c '
+            prog="$1"
+            "$prog" & pid=$!
+            sleep 8
+            if ! kill -0 "$pid" 2>/dev/null; then echo "::error::the spider exited right after it started"; exit 1; fi
+            "$prog" -stop
+            for _ in $(seq 1 20); do
+              if ! kill -0 "$pid" 2>/dev/null; then echo "OK: started, ran, stopped"; exit 0; fi
+              sleep 1
+            done
+            echo "::error::-stop did not end the spider"; kill "$pid" 2>/dev/null; exit 1
+          ' _ "$prog"
+          EOF
+          chmod +x build/smoke.sh
+
+      # ---- portable app ---------------------------------------------------------------------
+      - name: Build AppImage (portable)
+        run: |
+          set -euo pipefail
+          # Python + PyQt6 + the program, frozen into one folder
+          python3 -m venv build/venv
+          build/venv/bin/pip install --quiet --upgrade pip
+          build/venv/bin/pip install --quiet pyinstaller PyQt6
+          build/venv/bin/pyinstaller --noconfirm --clean --onedir --name spidereko \
+            --distpath build/pyi/dist --workpath build/pyi/work python/spidereko.py
+          test -x build/pyi/dist/spidereko/spidereko
+          du -sh build/pyi/dist/spidereko
+
+          appdir="$PWD/build/AppDir-py"
+          mkdir -p "$appdir/usr/lib" "$appdir/usr/share/applications" "$appdir/usr/share/icons/hicolor/scalable/apps"
+          cp -a build/pyi/dist/spidereko "$appdir/usr/lib/spidereko"
+          cp build/spidereko.desktop "$appdir/usr/share/applications/spidereko.desktop"
+          cp build/spidereko.desktop "$appdir/spidereko.desktop"
+          cp assets/spidereko.svg "$appdir/usr/share/icons/hicolor/scalable/apps/spidereko.svg"
+          cp assets/spidereko.svg "$appdir/spidereko.svg"
+          # appimagetool wants a PNG icon in the top folder (it makes .DirIcon from it)
+          rsvg-convert -w 256 -h 256 assets/spidereko.svg -o "$appdir/spidereko.png"
+          install -Dm644 "$appdir/spidereko.png" "$appdir/usr/share/icons/hicolor/256x256/apps/spidereko.png"
+          ln -sf spidereko.png "$appdir/.DirIcon"
+
+          cat > "$appdir/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/lib/spidereko/spidereko" "$@"
+          EOF
+          chmod +x "$appdir/AppRun"
+
+          curl -fsSL -o build/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x build/appimagetool
+          ARCH=x86_64 build/appimagetool -n "$appdir" "dist/spidereko-python-${VERSION}-x86_64.AppImage"
+          ls -lh dist
+
+      - name: Test AppImage
+        run: build/smoke.sh "$PWD/dist/spidereko-python-${VERSION}-x86_64.AppImage"
+
+      # ---- deb ------------------------------------------------------------------------------
+      - name: Build .deb
+        env:
+          MAINTAINER: ${{ github.repository_owner }} <${{ github.repository_owner }}@users.noreply.github.com>
+          HOMEPAGE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          root="$PWD/build/deb-py"
+          mkdir -p "$root/usr/bin"
+          # same program file; only the first line changes, to the system Python
+          sed '1s|.*|#!/usr/bin/python3|' python/spidereko.py > "$root/usr/bin/spidereko"
+          chmod 755 "$root/usr/bin/spidereko"
+          head -n 1 "$root/usr/bin/spidereko"
+          install -Dm644 build/spidereko.desktop "$root/usr/share/applications/spidereko.desktop"
+          install -Dm644 assets/spidereko.svg    "$root/usr/share/icons/hicolor/scalable/apps/spidereko.svg"
+          install -Dm644 LICENSE.txt             "$root/usr/share/doc/spidereko-python/copyright"
+
+          mkdir -p "$root/DEBIAN"
+          cat > "$root/DEBIAN/control" <<EOF
+          Package: spidereko-python
+          Version: ${VERSION}
+          Architecture: all
+          Maintainer: ${MAINTAINER}
+          Section: x11
+          Priority: optional
+          Homepage: ${HOMEPAGE}
+          Installed-Size: $(du -sk "$root/usr" | cut -f1)
+          Depends: python3, python3-pyqt6
+          Recommends: xdotool
+          Conflicts: spidereko
+          Replaces: spidereko
+          Description: A spider that chases your mouse pointer around the desktop
+           Like oneko, but a spider: eight inverse-kinematics legs, it sits just
+           above the pointer and falls asleep when you stop moving.
+           This is the Python version (PyQt6); xdotool is only needed for -tofocus.
+           Needs an X11 session.
+          EOF
+          find "$root" -type d -exec chmod 755 {} +
+          dpkg-deb --root-owner-group -Zxz --build "$root" "dist/spidereko-python_${VERSION}_all.deb"
+          dpkg-deb --info "dist/spidereko-python_${VERSION}_all.deb"
+
+      - name: Test .deb
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y "./dist/spidereko-python_${VERSION}_all.deb"
+          dpkg -L spidereko-python
+          build/smoke.sh spidereko
+          sudo apt-get remove -y spidereko-python
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-packages
+          path: dist/*
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------------------------------
+  release:
+    name: Draft release
+    needs: [meta, build-c, build-c-advance, build-python]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.meta.outputs.tag }}
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: "*-packages"
+          merge-multiple: true
+          path: dist
+
+      - name: Checksums and release text
+        run: |
+          set -euo pipefail
+          ls -l dist
+          (cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          cat > notes.md <<'EOF'
+          A little spider that chases your mouse pointer around the Linux desktop (like *oneko*, but a spider).
+          Three flavours of the same idea - pick **one** (the normal C and the Advance one can also be installed side by side):
+
+          | File | What it is | How to use |
+          |---|---|---|
+          | `spidereko-c-@VERSION@-x86_64.AppImage` | **C version, portable** (lightest) - nothing to install | make it executable, then double-click |
+          | `spidereko_@VERSION@_amd64.deb` | C version, installer | `sudo apt install ./spidereko_@VERSION@_amd64.deb` |
+          | `spidereko-advance-@VERSION@-x86_64.AppImage` | **C Advance, portable** - like the C version, plus: when you stop moving the mouse the spider can **weave a web** (or write your own text with it) instead of sleeping | make it executable, then double-click |
+          | `spidereko-advance_@VERSION@_amd64.deb` | C Advance, installer (own name and own settings, does not replace the normal `spidereko`) | `sudo apt install ./spidereko-advance_@VERSION@_amd64.deb` |
+          | `spidereko-python-@VERSION@-x86_64.AppImage` | **Python version, portable** - Python and Qt are inside | make it executable, then double-click |
+          | `spidereko-python_@VERSION@_all.deb` | Python version, installer (uses the system Python and `python3-pyqt6`) | `sudo apt install ./spidereko-python_@VERSION@_all.deb` |
+          | `SHA256SUMS.txt` | checksums | `sha256sum -c SHA256SUMS.txt` |
+
+          **Double-click an AppImage:** right-click the file -> Properties -> Permissions -> *Allow executing file as program*
+          (or `chmod +x <file>`). It needs no installation; `./<file>.AppImage -install` adds it to the app menu if you want that.
+
+          * The C and Python `.deb` packages replace each other (both provide `/usr/bin/spidereko`); settings are shared and kept.
+          * **C Advance** is a separate program (`/usr/bin/spidereko-advance`, settings in `~/.config/spidereko-advance/`): turn on *Weave a web and hang in it instead of sleeping* in its settings (or run `spidereko-advance -web`), and type a text into *Web text* if the spider should write it.
+          * Needs an **X11 session** (on Wayland the spider cannot see the pointer).
+          * Built on Ubuntu 24.04: the C packages and the portable apps need glibc 2.39 or newer (Debian 13, Ubuntu 24.04, Fedora 40, ...).
+          * `-tofocus` in the Python version needs `xdotool` installed on the system.
+          * Update an installed copy by installing the new file over it; your settings stay.
+          EOF
+          sed -i "s/@VERSION@/${VERSION}/g" notes.md
+
+      - name: Create the draft release
+        run: |
+          set -euo pipefail
+          # A draft of the same tag from an earlier run is replaced; a published release is never touched.
+          gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name==\"${TAG}\") | \"\(.id) \(.draft)\"" > old.txt
+          while read -r id draft; do
+            [ -n "${id:-}" ] || continue
+            if [ "$draft" = "true" ]; then
+              gh api -X DELETE "repos/${GH_REPO}/releases/${id}"
+              echo "removed the old draft ${id}"
+            else
+              echo "::error::Release ${TAG} is already published. Use a new tag."
+              exit 1
+            fi
+          done < old.txt
+
+          gh release create "$TAG" dist/* \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "Spidereko ${TAG}" \
+            --notes-file notes.md
+          echo "Draft release created: open Releases and press Publish when you are happy with it." >> "$GITHUB_STEP_SUMMARY"

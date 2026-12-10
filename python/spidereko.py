@@ -18,6 +18,9 @@ Usage (oneko-style options; single or double dash both work):
     spidereko -tofocus             chase the focused window instead (needs xdotool)
     spidereko -notofocus           chase the pointer again
     spidereko -off / -on           hide / show the spider (the program keeps running)
+    spidereko -shadow / -noshadow  soft shadow under the spider (default off - it costs a little CPU)
+    spidereko -hidefs / -nohidefs  hide the spider while a full-screen window (video, game) is in front (default on)
+    spidereko -fps 30              animation frame rate (default 30; the lower, the lighter)
     spidereko -reset               back to the default settings
     spidereko -stop                stop the running spider
     spidereko -toggle              start if none is running, otherwise stop
@@ -43,6 +46,8 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
+import traceback
 from cmath import rect as polar
 
 APP_NAME = "spidereko"
@@ -53,23 +58,28 @@ APP_NAME = "spidereko"
 # --------------------------------------------------------------------------- #
 
 def find_instances():
-    """PIDs of other running spidereko processes (never the calling process itself)."""
+    """PIDs of other running spidereko processes of this user (never the calling process itself)."""
     pids = []
-    me = os.getpid()
+    me, uid = os.getpid(), os.getuid()
     for entry in os.listdir("/proc"):
         if not entry.isdigit() or int(entry) == me:
             continue
         try:
-            with open(f"/proc/{entry}/cmdline", "rb") as fh:
+            if os.stat("/proc/" + entry).st_uid != uid:
+                continue
+            with open("/proc/%s/cmdline" % entry, "rb") as fh:
                 argv = fh.read().decode(errors="ignore").split("\0")
         except OSError:
             continue
-        if len(argv) < 2 or "python" not in os.path.basename(argv[0]):
+        if argv and os.path.basename(argv[0]) == APP_NAME:      # the portable (AppImage) build, or the C program
+            pids.append(int(entry))
             continue
-        script = os.path.basename(argv[1])
-        if script not in (APP_NAME, APP_NAME + ".py"):
+        if not argv or "python" not in os.path.basename(argv[0]):
             continue
-        pids.append(int(entry))
+        # the script is the first argument that is not an interpreter option (-u, -B, ...)
+        script = next((a for a in argv[1:] if a and not a.startswith("-")), "")
+        if os.path.basename(script) in (APP_NAME, APP_NAME + ".py"):
+            pids.append(int(entry))
     return pids
 
 
@@ -78,12 +88,14 @@ def stop_instances():
     pid = running_pid()
     if pid and pid != os.getpid():
         pids.add(pid)
+    stopped = 0
     for pid in pids:
         try:
             os.kill(pid, signal.SIGTERM)
+            stopped += 1
         except OSError:
             pass
-    return len(pids)
+    return stopped
 
 
 # --------------------------------------------------------------------------- #
@@ -99,7 +111,12 @@ def _on_usr1(*_):
 
 
 def _lock_path():
-    base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if not base or not os.path.isdir(base):
+        # no runtime dir: use a private per-user folder, not a guessable file in /tmp
+        cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        base = os.path.join(cache, APP_NAME)
+        os.makedirs(base, exist_ok=True)
     return os.path.join(base, "%s-%d.pid" % (APP_NAME, os.getuid()))
 
 
@@ -145,15 +162,19 @@ def running_pid():
     except OSError:
         return None
     with fh:
-        try:
-            fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError:           # somebody holds the exclusive lock -> a spider is alive
+        for _ in range(10):
             try:
-                return int(fh.read().strip())
-            except ValueError:
-                return None
-        fcntl.flock(fh, fcntl.LOCK_UN)
-        return None
+                fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError:           # somebody holds the exclusive lock -> a spider is alive
+                fh.seek(0)
+                try:
+                    return int(fh.read().strip())
+                except ValueError:    # it has locked but not written its pid yet: look again in a moment
+                    time.sleep(0.02)
+                    continue
+            fcntl.flock(fh, fcntl.LOCK_UN)
+            return None
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -161,7 +182,8 @@ def running_pid():
 # --------------------------------------------------------------------------- #
 
 DEFAULTS = {"enabled": True, "speed": 420.0, "idle": 2.5, "size": 1.0, "lift": 0.0,
-            "fg": "#16161c", "bg": "#9a9aae", "accent": "#e45cc0", "fps": 60, "tofocus": False}
+            "fg": "#16161c", "bg": "#9a9aae", "accent": "#e45cc0", "fps": 30, "tofocus": False,
+            "shadow": False, "hidefs": True}
 LIMITS = {"speed": (10.0, 10000.0), "idle": (0.0, 3600.0), "size": (0.3, 8.0), "lift": (-100.0, 100.0),
           "fps": (5, 240)}
 _HEX_COLOR = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
@@ -194,7 +216,7 @@ def clean_value(key, value):
             raise ValueError("must be between %g and %g" % (lo, hi))
         return int(value) if key == "fps" else float(value)
     if not valid_color(value):
-        raise ValueError("is not a valid color")
+        raise ValueError("is not a valid color (use #rrggbb or a color name)")
     return str(value)
 
 
@@ -228,11 +250,18 @@ def load_config():
 def save_config(conf):
     path = config_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w") as fh:
-        json.dump({k: conf.get(k, DEFAULTS[k]) for k in DEFAULTS}, fh, indent=2)
-        fh.write("\n")
-    os.replace(tmp, path)         # atomic: a reader never sees a half-written file
+    tmp = "%s.%d.tmp" % (path, os.getpid())     # own temp name: two writers never share one
+    try:
+        with open(tmp, "w") as fh:
+            json.dump({k: conf.get(k, DEFAULTS[k]) for k in DEFAULTS}, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp, path)     # atomic: a reader never sees a half-written file
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 # --------------------------------------------------------------------------- #
@@ -336,12 +365,21 @@ def _refresh_caches(paths):
             subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def _self_path():
+    """The file -install copies: this script - or, inside the portable AppImage, the AppImage file itself."""
+    image, appdir = os.environ.get("APPIMAGE"), os.environ.get("APPDIR")
+    if getattr(sys, "frozen", False) and image and appdir and os.path.isfile(image):
+        if os.path.realpath(sys.executable).startswith(os.path.realpath(appdir) + os.sep):
+            return os.path.realpath(image)
+    return os.path.realpath(__file__)
+
+
 def install_self():
     paths = _install_paths()
     for path in paths.values():
         os.makedirs(os.path.dirname(path), exist_ok=True)
 
-    src = os.path.realpath(__file__)
+    src = _self_path()
     if src != os.path.realpath(paths["bin"]):
         shutil.copyfile(src, paths["bin"])
     os.chmod(paths["bin"], 0o755)
@@ -396,6 +434,9 @@ CHASE, SLEEP = 0, 1
 WAKE_DIST = 12.0        # pointer must move this far from where the spider fell asleep to wake it
 SIT_EXTENT = 6.6        # measured: furthest any drawn part reaches from the body centre towards the pointer (body units)
 SIT_GAP = 1.2           # clear space (body units) kept between the spider and the pointer
+EDGE_MARGIN = 4.0       # body units: the spider never sits closer than this to the top edge of the screen
+CALM_MS = 66            # redraw interval while the spider stands still (only the breathing moves)
+SLEEP_MS = 150          # redraw / pointer-check interval while it is fast asleep (only the z-z-z moves)
 
 # (hip offset along the body axis, resting angle from "forward") for one side, in body units
 LEG_LAYOUT = [(0.90, 35.0), (0.35, 75.0), (-0.25, 112.0), (-0.85, 150.0)]
@@ -607,6 +648,10 @@ class SpiderSim:
                 leg.t, leg.dur, leg.stepping = 0.0, dur, True
                 airborne.add(leg.group)
 
+    def calm(self):
+        """Standing still with no foot in the air: nothing but the breathing animation changes."""
+        return abs(self.vel) < 5.0 and not any(leg.stepping for leg in self.legs)
+
     def settled(self):
         """Asleep, curled up and motionless: the window can refresh slowly."""
         return (self.state == SLEEP and self.curl < 0.47 and abs(self.vel) < 1.0
@@ -617,47 +662,86 @@ class SpiderSim:
 #  Qt part                                                                    #
 # --------------------------------------------------------------------------- #
 
-def paint_spider(p, sim, origin, colors):
-    """Draw the spider onto QPainter p; origin = world position of the canvas top-left."""
-    from PyQt6.QtCore import QPointF, Qt
-    from PyQt6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPolygonF
+_QT = None
 
-    fg, bg, accent = colors
+
+def _qt():
+    """The PyQt6 names used while painting - imported once (painting runs many times a second)."""
+    global _QT
+    if _QT is None:
+        from PyQt6 import QtCore, QtGui
+        _QT = argparse.Namespace(
+            QPointF=QtCore.QPointF, Qt=QtCore.Qt, QColor=QtGui.QColor, QFont=QtGui.QFont,
+            QPainter=QtGui.QPainter, QPainterPath=QtGui.QPainterPath, QPen=QtGui.QPen,
+            QPolygonF=QtGui.QPolygonF)
+    return _QT
+
+
+def _paint_cache(sim, colors, cache):
+    """Pens, colours and the font are built once and reused until the size or a colour changes."""
+    q = _qt()
     u = sim.u
-    ox, oy = origin
-    p.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-    def pt(c):
-        return QPointF(c.real - ox, c.imag - oy)
+    key = (u, tuple(c.rgba() for c in colors))
+    if cache.get("key") == key:
+        return cache
+    fg, bg, accent = colors
+    w_thigh, w_shin, extra = 0.38 * u, 0.28 * u, 0.26 * u
 
     def pen(color, w):
-        return QPen(color, max(w, 1.0), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
-                    Qt.PenJoinStyle.RoundJoin)
+        return q.QPen(color, max(w, 1.0), q.Qt.PenStyle.SolidLine, q.Qt.PenCapStyle.RoundCap,
+                      q.Qt.PenJoinStyle.RoundJoin)
+
+    outline = q.QColor(bg)
+    outline.setAlpha(210)
+    font = q.QFont()
+    font.setBold(True)
+    cache.clear()
+    cache.update(key=key, fg=fg, bg=bg, accent=accent, font=font,
+                 shadow=pen(q.QColor(0, 0, 0, 55), w_shin),
+                 thigh_out=pen(outline, w_thigh + extra), shin_out=pen(outline, w_shin + extra),
+                 thigh=pen(fg, w_thigh), shin=pen(fg, w_shin),
+                 body=pen(outline, 0.2 * u), eye_closed=pen(bg, 0.12 * u))
+    return cache
+
+
+def paint_spider(p, sim, origin, colors, cache):
+    """Draw the spider onto QPainter p; origin = world position of the canvas top-left.
+    All legs of one kind are drawn as ONE path, so a frame is only a handful of draw calls."""
+    q = _qt()
+    c = _paint_cache(sim, colors, cache)
+    u = sim.u
+    ox, oy = origin
+    p.setRenderHint(q.QPainter.RenderHint.Antialiasing)
+    p.setBrush(q.Qt.BrushStyle.NoBrush)
+
+    def pt(z):
+        return q.QPointF(z.real - ox, z.imag - oy)
 
     joints = [sim.leg_joints(leg) for leg in sim.legs]
-    w_thigh, w_shin, extra = 0.38 * u, 0.28 * u, 0.26 * u
-    shadow = QColor(0, 0, 0, 55)
-    sh = 0.35 * u * complex(0.5, 1.0)
 
-    # soft shadow under legs and body
-    for hip, knee, foot in joints:
-        path = QPainterPath(pt(hip + sh))
-        path.lineTo(pt(knee + sh))
-        path.lineTo(pt(foot + sh))
-        p.setPen(pen(shadow, w_shin))
+    if sim.cfg.shadow:                                      # soft shadow under the legs (optional)
+        sh = 0.35 * u * complex(0.5, 1.0)
+        path = q.QPainterPath()
+        for hip, knee, foot in joints:
+            path.moveTo(pt(hip + sh))
+            path.lineTo(pt(knee + sh))
+            path.lineTo(pt(foot + sh))
+        p.setPen(c["shadow"])
         p.drawPath(path)
 
-    # legs: all outlines first, then all fills, so neighbouring legs never cut into each other
-    outline = QColor(bg)
-    outline.setAlpha(210)
-    for hip, knee, foot in joints:
-        for a, b, w in ((hip, knee, w_thigh), (knee, foot, w_shin)):
-            p.setPen(pen(outline, w + extra))
-            p.drawLine(pt(a), pt(b))
-    for hip, knee, foot in joints:
-        for a, b, w in ((hip, knee, w_thigh), (knee, foot, w_shin)):
-            p.setPen(pen(fg, w))
-            p.drawLine(pt(a), pt(b))
+    def segments(i, j):
+        path = q.QPainterPath()
+        for joint in joints:
+            path.moveTo(pt(joint[i]))
+            path.lineTo(pt(joint[j]))
+        return path
+
+    thighs, shins = segments(0, 1), segments(1, 2)
+    # all outlines first, then all fills, so neighbouring legs never cut into each other
+    for pen_, path in ((c["thigh_out"], thighs), (c["shin_out"], shins),
+                       (c["thigh"], thighs), (c["shin"], shins)):
+        p.setPen(pen_)
+        p.drawPath(path)
 
     # body (drawn in the spider's own frame: +x is forward)
     asleep = sim.state == SLEEP
@@ -665,54 +749,50 @@ def paint_spider(p, sim, origin, colors):
     p.save()
     p.translate(pt(sim.pos))
     p.rotate(math.degrees(sim.heading))
-    body_pen = pen(outline, 0.2 * u)
 
-    p.setPen(pen(outline, w_shin + extra))                       # pedipalps
-    for s in (-1, 1):
-        p.drawLine(QPointF(1.9 * u, s * 0.3 * u), QPointF(2.45 * u, s * 0.16 * u))
-    p.setPen(pen(fg, w_shin))
-    for s in (-1, 1):
-        p.drawLine(QPointF(1.9 * u, s * 0.3 * u), QPointF(2.45 * u, s * 0.16 * u))
+    for pen_ in (c["shin_out"], c["shin"]):                 # pedipalps
+        p.setPen(pen_)
+        for s in (-1, 1):
+            p.drawLine(q.QPointF(1.9 * u, s * 0.3 * u), q.QPointF(2.45 * u, s * 0.16 * u))
 
-    p.setPen(body_pen)
-    p.setBrush(fg)
-    p.drawEllipse(QPointF(-1.5 * u, 0), 1.9 * u * breath, 1.5 * u * breath)   # abdomen
-    p.drawEllipse(QPointF(0.9 * u, 0), 1.2 * u, 1.0 * u)                      # head + thorax
+    p.setPen(c["body"])
+    p.setBrush(c["fg"])
+    p.drawEllipse(q.QPointF(-1.5 * u, 0), 1.9 * u * breath, 1.5 * u * breath)   # abdomen
+    p.drawEllipse(q.QPointF(0.9 * u, 0), 1.2 * u, 1.0 * u)                      # head + thorax
 
-    p.setPen(Qt.PenStyle.NoPen)                                               # hourglass mark
-    p.setBrush(accent)
+    p.setPen(q.Qt.PenStyle.NoPen)                                               # hourglass mark
+    p.setBrush(c["accent"])
     cx = -1.5 * u
-    p.drawPolygon(QPolygonF([QPointF(cx - 0.6 * u, -0.45 * u), QPointF(cx - 0.6 * u, 0.45 * u),
-                             QPointF(cx, 0)]))
-    p.drawPolygon(QPolygonF([QPointF(cx + 0.6 * u, -0.45 * u), QPointF(cx + 0.6 * u, 0.45 * u),
-                             QPointF(cx, 0)]))
+    p.drawPolygon(q.QPolygonF([q.QPointF(cx - 0.6 * u, -0.45 * u), q.QPointF(cx - 0.6 * u, 0.45 * u),
+                               q.QPointF(cx, 0)]))
+    p.drawPolygon(q.QPolygonF([q.QPointF(cx + 0.6 * u, -0.45 * u), q.QPointF(cx + 0.6 * u, 0.45 * u),
+                               q.QPointF(cx, 0)]))
 
-    if asleep:                                                                # closed eyes
-        p.setPen(pen(bg, 0.12 * u))
+    if asleep:                                                                  # closed eyes
+        p.setPen(c["eye_closed"])
         for s in (-1, 1):
-            p.drawLine(QPointF(1.5 * u, s * 0.38 * u - 0.16 * u),
-                       QPointF(1.5 * u, s * 0.38 * u + 0.16 * u))
-    else:                                                                     # open eyes
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(bg)
+            p.drawLine(q.QPointF(1.5 * u, s * 0.38 * u - 0.16 * u),
+                       q.QPointF(1.5 * u, s * 0.38 * u + 0.16 * u))
+    else:                                                                       # open eyes
+        p.setPen(q.Qt.PenStyle.NoPen)
+        p.setBrush(c["bg"])
         for s in (-1, 1):
-            p.drawEllipse(QPointF(1.55 * u, s * 0.38 * u), 0.26 * u, 0.26 * u)
-            p.drawEllipse(QPointF(1.8 * u, s * 0.62 * u), 0.13 * u, 0.13 * u)
+            p.drawEllipse(q.QPointF(1.55 * u, s * 0.38 * u), 0.26 * u, 0.26 * u)
+            p.drawEllipse(q.QPointF(1.8 * u, s * 0.62 * u), 0.13 * u, 0.13 * u)
     p.restore()
 
     # floating "z z z" while asleep
     if asleep:
         base = pt(sim.pos)
-        font = QFont()
-        font.setBold(True)
+        font = c["font"]
         for k in range(3):
             ph = (sim.time * 0.45 + k / 3.0) % 1.0
-            col = QColor(bg)
+            col = q.QColor(c["bg"])
             col.setAlpha(int(255 * (1 - ph)))
             font.setPixelSize(max(7, int(u * (1.0 + ph * 0.9))))
             p.setFont(font)
             p.setPen(col)
-            p.drawText(QPointF(base.x() + 1.6 * u + ph * 2.0 * u, base.y() - 1.6 * u - ph * 4.0 * u), "z")
+            p.drawText(q.QPointF(base.x() + 1.6 * u + ph * 2.0 * u, base.y() - 1.6 * u - ph * 4.0 * u), "z")
 
 
 def draw_icon(p, size, style="app"):
@@ -810,9 +890,131 @@ SLIDER_ROWS = [
 COLOR_ROWS = [("fg", "Body"), ("bg", "Outline / eyes"), ("accent", "Mark")]
 
 
-def build_settings_window(cfg, on_change, on_reset, icon):
+# --------------------------------------------------------------------------- #
+#  Full-screen windows (-hidefs): plain Xlib through ctypes - nothing to install  #
+# --------------------------------------------------------------------------- #
+
+class FullscreenWatcher:
+    """Tells whether the ACTIVE window is full-screen (EWMH _NET_WM_STATE_FULLSCREEN), is not minimised,
+    and covers the pointer (so a second monitor without a full-screen window keeps its spider).
+    Talks to the X server through libX11 with ctypes, which every X11 desktop has. `ok` is False when
+    that is not possible (no libX11, no X11 session): the option then simply does nothing."""
+
+    def __init__(self):
+        self.ok = False
+        try:
+            import ctypes
+            import ctypes.util
+            from ctypes import POINTER, byref, c_char_p, c_int, c_long, c_ulong, c_void_p, CFUNCTYPE
+            lib = None
+            for name in ("libX11.so.6", ctypes.util.find_library("X11")):
+                if name:
+                    try:
+                        lib = ctypes.CDLL(name)
+                        break
+                    except OSError:
+                        pass
+            if lib is None:
+                return
+            lib.XOpenDisplay.restype = c_void_p
+            lib.XOpenDisplay.argtypes = [c_char_p]
+            lib.XDefaultRootWindow.restype = c_ulong
+            lib.XDefaultRootWindow.argtypes = [c_void_p]
+            lib.XInternAtom.restype = c_ulong
+            lib.XInternAtom.argtypes = [c_void_p, c_char_p, c_int]
+            lib.XGetWindowProperty.restype = c_int
+            lib.XGetWindowProperty.argtypes = [c_void_p, c_ulong, c_ulong, c_long, c_long, c_int, c_ulong,
+                                               POINTER(c_ulong), POINTER(c_int), POINTER(c_ulong),
+                                               POINTER(c_ulong), POINTER(c_void_p)]
+            lib.XFree.argtypes = [c_void_p]
+            lib.XGetGeometry.restype = c_int
+            lib.XGetGeometry.argtypes = [c_void_p, c_ulong, POINTER(c_ulong), POINTER(c_int), POINTER(c_int),
+                                         POINTER(c_int), POINTER(c_int), POINTER(c_int), POINTER(c_int)]
+            lib.XTranslateCoordinates.restype = c_int
+            lib.XTranslateCoordinates.argtypes = [c_void_p, c_ulong, c_ulong, c_int, c_int,
+                                                  POINTER(c_int), POINTER(c_int), POINTER(c_ulong)]
+            lib.XQueryPointer.restype = c_int
+            lib.XQueryPointer.argtypes = [c_void_p, c_ulong, POINTER(c_ulong), POINTER(c_ulong), POINTER(c_int),
+                                          POINTER(c_int), POINTER(c_int), POINTER(c_int), POINTER(c_int)]
+            # a window that vanishes while we look at it must not end the program (Xlib's default handler exits)
+            self._on_error = CFUNCTYPE(c_int, c_void_p, c_void_p)(lambda _d, _e: 0)
+            self._on_io_error = CFUNCTYPE(c_int, c_void_p)(lambda _d: os._exit(0))   # the X server went away
+            lib.XSetErrorHandler(self._on_error)
+            lib.XSetIOErrorHandler(self._on_io_error)
+            dpy = lib.XOpenDisplay(None)
+            if not dpy:
+                return
+            self._c, self._lib, self._dpy = ctypes, lib, dpy
+            self._root = lib.XDefaultRootWindow(dpy)
+            atom = lambda name: lib.XInternAtom(dpy, name, 0)
+            self._a_active = atom(b"_NET_ACTIVE_WINDOW")
+            self._a_state = atom(b"_NET_WM_STATE")
+            self._a_full = atom(b"_NET_WM_STATE_FULLSCREEN")
+            self._a_hidden = atom(b"_NET_WM_STATE_HIDDEN")
+            self.ok = True
+        except Exception:
+            self.ok = False
+
+    def _property(self, window, prop):
+        """The list of 32-bit values of a window property ([] when it is missing or the window is gone)."""
+        c, lib = self._c, self._lib
+        kind, fmt, n, after, data = c.c_ulong(), c.c_int(), c.c_ulong(), c.c_ulong(), c.c_void_p()
+        status = lib.XGetWindowProperty(self._dpy, window, prop, 0, 64, 0, 0, c.byref(kind), c.byref(fmt),
+                                        c.byref(n), c.byref(after), c.byref(data))
+        if status != 0 or not data.value:
+            return []
+        try:
+            if fmt.value != 32:
+                return []
+            arr = c.cast(data, c.POINTER(c.c_ulong))
+            return [arr[i] for i in range(n.value)]
+        finally:
+            lib.XFree(data)
+
+    def pointer_covered(self):
+        """True while the active window is full-screen, visible, and the pointer is inside it."""
+        if not self.ok:
+            return False
+        try:
+            c, lib, dpy = self._c, self._lib, self._dpy
+            active = self._property(self._root, self._a_active)
+            if not active or not active[0]:
+                return False
+            win = active[0]
+            state = self._property(win, self._a_state)
+            if self._a_full not in state or self._a_hidden in state:
+                return False
+            root, x, y, w, h, bw, depth = c.c_ulong(), c.c_int(), c.c_int(), c.c_int(), c.c_int(), c.c_int(), c.c_int()
+            if not lib.XGetGeometry(dpy, win, c.byref(root), c.byref(x), c.byref(y), c.byref(w), c.byref(h),
+                                    c.byref(bw), c.byref(depth)):
+                return False                                    # the window just vanished
+            rx, ry, child = c.c_int(), c.c_int(), c.c_ulong()
+            if not lib.XTranslateCoordinates(dpy, win, self._root, 0, 0, c.byref(rx), c.byref(ry), c.byref(child)):
+                return False
+            r2, c2, px, py, wx, wy, mask = (c.c_ulong(), c.c_ulong(), c.c_int(), c.c_int(), c.c_int(), c.c_int(),
+                                            c.c_int())
+            if not lib.XQueryPointer(dpy, self._root, c.byref(r2), c.byref(c2), c.byref(px), c.byref(py),
+                                     c.byref(wx), c.byref(wy), c.byref(mask)):
+                return False
+            return rx.value <= px.value < rx.value + w.value and ry.value <= py.value < ry.value + h.value
+        except Exception:
+            return False
+
+
+_FS_WATCHER = None
+
+
+def fullscreen_watcher():
+    global _FS_WATCHER
+    if _FS_WATCHER is None:
+        _FS_WATCHER = FullscreenWatcher()
+    return _FS_WATCHER
+
+
+def build_settings_window(cfg, on_change, on_reset, icon, on_closed):
     """The settings window. on_change(key, value) is called for every edit, on_reset() for the
-    defaults button; window.refresh() copies the live settings (cfg) into the controls."""
+    defaults button; on_closed(window) when it is closed; window.refresh() copies the live settings
+    (cfg) into the controls."""
     from PyQt6.QtCore import Qt
     from PyQt6.QtGui import QColor
     from PyQt6.QtWidgets import (QCheckBox, QColorDialog, QFormLayout, QHBoxLayout, QLabel,
@@ -833,6 +1035,7 @@ def build_settings_window(cfg, on_change, on_reset, icon):
 
             form = QFormLayout()
             self.sliders = {}
+            self.base_range = {}
             for key, label, lo, hi, scale, fmt in SLIDER_ROWS:
                 slider = QSlider(Qt.Orientation.Horizontal)
                 slider.setRange(int(round(lo * scale)), int(round(hi * scale)))
@@ -845,6 +1048,7 @@ def build_settings_window(cfg, on_change, on_reset, icon):
                 row.addWidget(shown)
                 form.addRow(label, row)
                 self.sliders[key] = (slider, shown, scale, fmt)
+                self.base_range[key] = (slider.minimum(), slider.maximum())
 
             self.color_buttons = {}
             colors = QHBoxLayout()
@@ -856,12 +1060,23 @@ def build_settings_window(cfg, on_change, on_reset, icon):
             form.addRow("Colors", colors)
             root.addLayout(form)
 
+            self.chk_shadow = QCheckBox("Soft shadow under the spider")
+            self.chk_shadow.toggled.connect(lambda on: self._edit("shadow", on))
+            root.addWidget(self.chk_shadow)
+
             self.chk_focus = QCheckBox("Chase the focused window instead of the pointer")
             if not shutil.which("xdotool"):
                 self.chk_focus.setEnabled(False)
                 self.chk_focus.setToolTip("Needs xdotool:  sudo apt install xdotool")
             self.chk_focus.toggled.connect(lambda on: self._edit("tofocus", on))
             root.addWidget(self.chk_focus)
+
+            self.chk_hidefs = QCheckBox("Hide the spider during full-screen video or games")
+            if not fullscreen_watcher().ok:
+                self.chk_hidefs.setEnabled(False)
+                self.chk_hidefs.setToolTip("Needs libX11 and an X11 session")
+            self.chk_hidefs.toggled.connect(lambda on: self._edit("hidefs", on))
+            root.addWidget(self.chk_hidefs)
 
             buttons = QHBoxLayout()
             reset = QPushButton("Reset to defaults")
@@ -872,6 +1087,10 @@ def build_settings_window(cfg, on_change, on_reset, icon):
             buttons.addStretch(1)
             buttons.addWidget(close)
             root.addLayout(buttons)
+
+        def closeEvent(self, event):
+            super().closeEvent(event)
+            on_closed(self)             # the owner drops and frees this window (it is rebuilt when needed)
 
         # -- from the controls to the spider ---------------------------- #
         def _edit(self, key, value):
@@ -903,9 +1122,14 @@ def build_settings_window(cfg, on_change, on_reset, icon):
             self.chk_on.setChecked(bool(cfg.enabled))
             for key, (slider, shown, scale, fmt) in self.sliders.items():
                 value = getattr(cfg, key)
-                slider.setValue(max(slider.minimum(), min(slider.maximum(), int(round(value * scale)))))
+                raw = int(round(value * scale))
+                lo, hi = self.base_range[key]
+                slider.setRange(min(lo, raw), max(hi, raw))     # a value set from the command line may lie outside
+                slider.setValue(raw)
                 shown.setText(fmt % value)
+            self.chk_shadow.setChecked(bool(cfg.shadow))
             self.chk_focus.setChecked(bool(cfg.tofocus))
+            self.chk_hidefs.setChecked(bool(cfg.hidefs))
             for key in self.color_buttons:
                 self._paint_button(key)
             self._busy = False
@@ -913,16 +1137,33 @@ def build_settings_window(cfg, on_change, on_reset, icon):
     return SettingsWindow()
 
 
+WAYLAND_WARNING = ("Wayland session detected. Global pointer tracking only works on X11, so the spider "
+                   "will not follow the pointer properly. Log in with an X11 session "
+                   "(on KDE: choose 'Plasma (X11)' on the login screen).")
+
+_SEEN_ERRORS = set()
+
+
+def _report_once(etype, value, tb):
+    """sys.excepthook while the GUI runs: PyQt would abort the whole program on an uncaught error inside
+    a Qt callback. Print each distinct error once instead and keep the spider alive."""
+    key = (etype.__name__, str(value))
+    if key not in _SEEN_ERRORS:
+        _SEEN_ERRORS.add(key)
+        traceback.print_exception(etype, value, tb)
+
+
 def run_gui(conf, show_settings=False):
-    if os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland":
-        print("spidereko: warning - Wayland session detected. Global pointer tracking only works "
-              "on X11; log in with an X11 session.", file=sys.stderr)
+    wayland = os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+    if wayland:
+        print("spidereko: warning - " + WAYLAND_WARNING, file=sys.stderr)
     os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
 
-    from PyQt6.QtCore import QElapsedTimer, QProcess, Qt, QTimer
-    from PyQt6.QtGui import QAction, QColor, QCursor, QPainter
+    from PyQt6.QtCore import QElapsedTimer, QPoint, QProcess, QProcessEnvironment, Qt, QTimer
+    from PyQt6.QtGui import QAction, QColor, QCursor, QGuiApplication, QPainter
     from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon, QWidget
 
+    sys.excepthook = _report_once
     cfg = argparse.Namespace(**conf)    # the LIVE settings: the simulation and the overlay read from this object
 
     def make_colors():
@@ -949,27 +1190,35 @@ def run_gui(conf, show_settings=False):
             cur = QCursor.pos()
             self.sim = SpiderSim(cfg, complex(cur.x() + 140 * cfg.size, cur.y()))
             self.colors = make_colors()
+            self.paint_cache = {}
             self.size_px = self.sim.window_size
             self.resize(self.size_px, self.size_px)
-            self.origin = (0, 0)
+            self.origin = (0, 0)                # world position of the canvas (used when painting)
+            self.moved_to = None                # where the window was last moved to (skip identical moves)
             self.focus_target = None
+            self.focus_misses = 0
             self.focus_proc = self.focus_timer = None
             self.xdotool_warned = False
             self.paused = False
+            self.fs_hidden = False              # hidden because a full-screen window is in front (-hidefs)
 
             self.clock = QElapsedTimer()
             self.clock.start()
             self.timer = QTimer(self)
-            self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+            self.timer.setTimerType(Qt.TimerType.CoarseTimer)    # +-5 % is plenty and lets the CPU sleep longer
             self.timer.timeout.connect(self.tick)
             self.fast_ms = max(5, int(1000 / cfg.fps))
             self.timer.start(self.fast_ms)
 
             self.raise_timer = QTimer(self)             # stay above windows that get raised later
             self.raise_timer.timeout.connect(self.raise_)
-            self.raise_timer.start(1000)
+            self.raise_timer.start(3000)
+
+            self.fs_timer = QTimer(self)                # looks for full-screen windows, only while needed
+            self.fs_timer.timeout.connect(self.fs_poll)
 
             self.sync_focus_tracking()
+            self.sync_fs()
 
         # -- live settings ------------------------------------------------- #
         def apply(self, new):
@@ -985,8 +1234,29 @@ def run_gui(conf, show_settings=False):
                 self.sim.wake()                 # a sleeping spider has to move to its new spot
             self.fast_ms = max(5, int(1000 / cfg.fps))
             self.sync_focus_tracking()
-            self.set_paused(not cfg.enabled)
+            self.sync_fs()
+            self.set_paused(not cfg.enabled or self.fs_hidden)
             self.update()
+
+        # -- full-screen windows (-hidefs) ------------------------------- #
+        def fs_wanted(self):
+            return bool(cfg.enabled and cfg.hidefs and fullscreen_watcher().ok)
+
+        def sync_fs(self):
+            """Look for full-screen windows only while the spider is on and the option is on."""
+            if self.fs_wanted():
+                if not self.fs_timer.isActive():
+                    self.fs_timer.start(700)
+                    self.fs_poll()                      # look right away
+            else:
+                self.fs_timer.stop()
+                self.fs_hidden = False
+
+        def fs_poll(self):
+            hidden = self.fs_wanted() and fullscreen_watcher().pointer_covered()
+            if hidden != self.fs_hidden:
+                self.fs_hidden = hidden
+                self.set_paused(not cfg.enabled or hidden)      # hide / show, like -off / -on
 
         # -- window chasing (-tofocus) ----------------------------------- #
         def sync_focus_tracking(self):
@@ -1000,10 +1270,18 @@ def run_gui(conf, show_settings=False):
                 want = False
             if want and self.focus_proc is None:
                 self.focus_proc = QProcess(self)
+                if getattr(sys, "frozen", False):   # portable build: xdotool must not load our bundled libraries
+                    env = QProcessEnvironment.systemEnvironment()
+                    if env.contains("LD_LIBRARY_PATH_ORIG"):
+                        env.insert("LD_LIBRARY_PATH", env.value("LD_LIBRARY_PATH_ORIG"))
+                    else:
+                        env.remove("LD_LIBRARY_PATH")
+                    self.focus_proc.setProcessEnvironment(env)
                 self.focus_proc.finished.connect(self._focus_done)
                 self.focus_timer = QTimer(self)
                 self.focus_timer.timeout.connect(self._focus_poll)
-                self.focus_timer.start(250)
+                if not self.paused:             # no polling while the spider is hidden
+                    self.focus_timer.start(500)
             elif not want and self.focus_proc is not None:
                 self.focus_timer.stop()
                 self.focus_proc.finished.disconnect()
@@ -1025,33 +1303,64 @@ def run_gui(conf, show_settings=False):
             try:
                 x, y, w = int(vals["X"]), int(vals["Y"]), int(vals["WIDTH"])
             except (KeyError, ValueError):
+                self.focus_misses += 1          # no focused window (a few misses in a row: chase the pointer)
+                if self.focus_misses >= 3:
+                    self.focus_target = None
                 return
+            self.focus_misses = 0
             if w > 40:
                 self.focus_target = complex(x + w / 2, y)       # top edge, centre of the window
 
         # -- main loop ---------------------------------------------------- #
+        def keep_on_screen(self, target, look):
+            """The spider sits above the pointer; near the top of the screen that would be off screen,
+            so there it slides down instead (smoothly - no jumping)."""
+            screen = QGuiApplication.screenAt(QPoint(int(look.real), int(look.imag)))
+            if screen is not None:
+                top = screen.geometry().top() + EDGE_MARGIN * self.sim.u
+                if target.imag < top:
+                    target = complex(target.real, top)
+            return target
+
         def tick(self):
-            dt = min(self.clock.restart() / 1000.0, 0.05)
+            real = min(self.clock.restart() / 1000.0, 0.25)
+            sim = self.sim
             if self.focus_target is not None and cfg.tofocus:
                 look = self.focus_target
             else:
                 cur = QCursor.pos()
                 look = complex(cur.x(), cur.y())
-            self.sim.step(dt, self.sim.anchor_for(look), look)
+            target = self.keep_on_screen(sim.anchor_for(look), look)
+            # a slow tick (calm / asleep) is simulated in small steps, so it behaves like a fast one
+            n = max(1, math.ceil(real / 0.05))
+            for _ in range(n):
+                sim.step(real / n, target, look)
 
             half = self.size_px / 2
-            self.origin = (math.floor(self.sim.pos.real - half), math.floor(self.sim.pos.imag - half))
-            self.move(*self.origin)
+            self.origin = (math.floor(sim.pos.real - half), math.floor(sim.pos.imag - half))
+            if self.origin != self.moved_to:    # a standing spider needs no window move at all
+                self.moved_to = self.origin
+                self.move(*self.origin)
 
-            slow = self.sim.settled()
-            interval = 50 if slow else self.fast_ms
+            # how often to redraw: full rate only while something really moves
+            settled = sim.settled()
+            if settled:
+                interval = SLEEP_MS
+            elif sim.calm():
+                interval = max(self.fast_ms, CALM_MS)
+            else:
+                interval = self.fast_ms
             if self.timer.interval() != interval:
                 self.timer.setInterval(interval)
+            if self.focus_timer is not None:
+                poll = 1000 if settled else 500
+                if self.focus_timer.interval() != poll:
+                    self.focus_timer.setInterval(poll)
             self.update()
 
         def paintEvent(self, _event):
             p = QPainter(self)
-            paint_spider(p, self.sim, self.origin, self.colors)
+            paint_spider(p, self.sim, self.origin, self.colors, self.paint_cache)
             p.end()
 
         def set_paused(self, paused):
@@ -1061,24 +1370,40 @@ def run_gui(conf, show_settings=False):
             if paused:
                 self.timer.stop()
                 self.raise_timer.stop()
+                if self.focus_timer is not None:
+                    self.focus_timer.stop()
                 self.hide()
             else:
                 self.clock.restart()
+                self.moved_to = None
                 self.show()
                 self.timer.start(self.fast_ms)
-                self.raise_timer.start(1000)
+                self.raise_timer.start(3000)
+                if self.focus_timer is not None:
+                    self.focus_timer.start(500)
 
     overlay = Overlay()
-    if cfg.enabled:
+    if cfg.enabled and not overlay.fs_hidden:
         overlay.show()
     else:
         overlay.set_paused(True)
 
     act_pause = None
-    settings_win = None                          # built the first time it is asked for
+    settings_win = None                          # built when asked for, freed again when closed
+    last_disk = dict(conf)                       # what the config file held when we last read / wrote it
 
     def current_settings():
         return {k: getattr(cfg, k) for k in DEFAULTS}
+
+    def save_now(settings):
+        """Write the config; a failure (read-only disk, ...) is reported but must never kill the spider."""
+        nonlocal last_disk
+        try:
+            save_config(settings)
+        except OSError as exc:
+            print("spidereko: cannot save the settings: %s" % exc, file=sys.stderr)
+        else:
+            last_disk = dict(settings)
 
     def sync_tray():
         """Make the tray's Hide/Show entry match cfg.enabled (also after a change from outside)."""
@@ -1100,7 +1425,7 @@ def run_gui(conf, show_settings=False):
     save_timer = QTimer()
     save_timer.setSingleShot(True)
     save_timer.setInterval(300)
-    save_timer.timeout.connect(lambda: save_config(current_settings()))
+    save_timer.timeout.connect(lambda: save_now(current_settings()))
 
     def commit(changes, immediate=False, refresh=False):
         now = current_settings()
@@ -1112,16 +1437,22 @@ def run_gui(conf, show_settings=False):
         apply_settings(now, refresh=refresh)
         if immediate:
             save_timer.stop()
-            save_config(now)
+            save_now(now)
         else:
             save_timer.start()
 
     def flush_settings():
         if save_timer.isActive():
             save_timer.stop()
-            save_config(current_settings())
+            save_now(current_settings())
 
     app.aboutToQuit.connect(flush_settings)
+
+    def settings_closed(win):
+        nonlocal settings_win
+        if settings_win is win:
+            settings_win = None
+        win.deleteLater()                        # the idle spider does not carry a hidden settings window around
 
     def open_settings():
         nonlocal settings_win
@@ -1129,7 +1460,7 @@ def run_gui(conf, show_settings=False):
             settings_win = build_settings_window(
                 cfg, lambda key, value: commit({key: value}),
                 lambda: commit(dict(DEFAULTS), immediate=True, refresh=True),
-                make_qicon("app"))
+                make_qicon("app"), settings_closed)
         settings_win.refresh()
         settings_win.show()
         settings_win.raise_()
@@ -1137,7 +1468,9 @@ def run_gui(conf, show_settings=False):
 
     # -- tray icon: settings, hide / show, quit --------------------------- #
     tray = None
-    if QSystemTrayIcon.isSystemTrayAvailable():
+
+    def make_tray():
+        nonlocal tray, act_pause
         tray = QSystemTrayIcon(make_qicon("tray"), app)
         tray.setToolTip("Spidereko")
         menu = QMenu()
@@ -1163,15 +1496,41 @@ def run_gui(conf, show_settings=False):
         sync_tray()
         tray.show()
         app._tray, app._menu = tray, menu      # keep references alive
+        if wayland:                              # the terminal warning is invisible when started from the menu
+            tray.showMessage("Spidereko", WAYLAND_WARNING, QSystemTrayIcon.MessageIcon.Warning, 20000)
+
+    tray_retry = QTimer()
+    tray_tries = [0]
+
+    def tray_retry_tick():                       # at login the panel is often not ready yet: keep looking a while
+        tray_tries[0] += 1
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            tray_retry.stop()
+            make_tray()
+        elif tray_tries[0] >= 36:
+            tray_retry.stop()
+
+    if QSystemTrayIcon.isSystemTrayAvailable():
+        make_tray()
+    else:
+        tray_retry.timeout.connect(tray_retry_tick)
+        tray_retry.start(5000)
 
     # let Ctrl+C / SIGTERM (spidereko -stop) end the program cleanly
     signal.signal(signal.SIGINT, lambda *_: app.quit())
     signal.signal(signal.SIGTERM, lambda *_: app.quit())
 
     def on_wake():      # every 300 ms Python gets a turn to notice signals, e.g. "settings changed"
+        nonlocal last_disk
         if _FLAGS["reload"]:
             _FLAGS["reload"] = False
-            apply_settings(load_config())
+            # take over only what CHANGED in the file - an edit still waiting to be saved is not reverted
+            disk = load_config()
+            outside = {k: v for k, v in disk.items() if v != last_disk.get(k)}
+            last_disk = disk
+            now = current_settings()
+            now.update(outside)
+            apply_settings(now)
             if take_settings_request():          # 'spidereko -settings' / the app icon was clicked again
                 open_settings()
 
@@ -1190,7 +1549,7 @@ def run_gui(conf, show_settings=False):
 def parse_args(argv):
     """Returns (args, edits): edits = the settings the user explicitly asked for, already checked."""
     ap = argparse.ArgumentParser(
-        prog=APP_NAME,
+        prog=APP_NAME, allow_abbrev=False,
         description="A spider chases your mouse pointer around the desktop. Every setting you give is "
                     "saved, and applied at once to a spider that is already running.")
 
@@ -1203,13 +1562,18 @@ def parse_args(argv):
     opt("-size", "--size", type=float, help="spider scale (default %g)" % d["size"])
     opt("-lift", "--lift", type=float,
         help="height above the pointer, -100..100: 0 = just above it, higher = up, lower = down (default %g)" % d["lift"])
-    opt("-fg", "--fg", help="body color (default %s)" % d["fg"])
+    opt("-fg", "--fg", help="body color: #rrggbb or a color name (default %s)" % d["fg"])
     opt("-bg", "--bg", help="outline/eye color (default %s)" % d["bg"])
     opt("-accent", "--accent", help="abdomen mark color (default %s)" % d["accent"])
     opt("-fps", "--fps", type=int, help="animation frame rate (default %d)" % d["fps"])
     opt("-tofocus", "--tofocus", action="store_true",
         help="chase the focused window's top edge instead of the pointer (needs xdotool)")
     opt("-notofocus", "--notofocus", action="store_true", help="chase the pointer again")
+    opt("-shadow", "--shadow", action="store_true", help="draw a soft shadow under the spider (default: off)")
+    opt("-noshadow", "--noshadow", action="store_true", help="no shadow (lighter on the CPU)")
+    opt("-hidefs", "--hidefs", action="store_true",
+        help="hide the spider while a full-screen window (video, game) is in front (default: on)")
+    opt("-nohidefs", "--nohidefs", action="store_true", help="keep the spider visible over full-screen windows")
     opt("-settings", "--settings", action="store_true",
         help="open the settings window (starts the spider if it is not running)")
     opt("-on", "--on", action="store_true", help="show the spider (starts it if it is not running)")
@@ -1224,6 +1588,10 @@ def parse_args(argv):
 
     if args.tofocus and args.notofocus:
         ap.error("-tofocus and -notofocus cannot be used together")
+    if args.shadow and args.noshadow:
+        ap.error("-shadow and -noshadow cannot be used together")
+    if args.hidefs and args.nohidefs:
+        ap.error("-hidefs and -nohidefs cannot be used together")
     if args.on and args.off:
         ap.error("-on and -off cannot be used together")
     edits = {}
@@ -1236,6 +1604,10 @@ def parse_args(argv):
                 ap.error("-%s %s" % (key, exc))
     if args.tofocus or args.notofocus:
         edits["tofocus"] = bool(args.tofocus)
+    if args.shadow or args.noshadow:
+        edits["shadow"] = bool(args.shadow)
+    if args.hidefs or args.nohidefs:
+        edits["hidefs"] = bool(args.hidefs)
     if args.on or args.off:
         edits["enabled"] = bool(args.on)
     return args, edits
@@ -1269,24 +1641,36 @@ def main():
         said = (["defaults restored"] if args.reset else []) + ["%s=%s" % kv for kv in edits.items()]
         print("saved: " + ", ".join(said))
 
-    pid = running_pid()
-    if pid:
-        if not changed and not args.settings:
-            print("spidereko is already running (pid %d). Open the settings with 'spidereko -settings', "
-                  "change one, e.g. 'spidereko -speed 600', or stop it with 'spidereko -stop'." % pid)
-            return 0
+    def tell_running(pid):
+        """Hand the saved settings (and a settings-window request) to a running spider. False if it is gone."""
         try:
             if args.settings:
                 request_settings()
             os.kill(pid, signal.SIGUSR1)        # the running spider loads the file again (and opens the window)
-            print(", ".join((["applied to the running spider"] if changed else [])
-                            + (["opening the settings window"] if args.settings else [])))
-            return 0
         except OSError:
-            pass                                # it ended just now - start a fresh one below
+            return False
+        print(", ".join((["applied to the running spider"] if changed else [])
+                        + (["opening the settings window"] if args.settings else [])))
+        return True
+
+    pid = running_pid()
+    if pid:
+        if not changed and not args.settings:
+            # plain 'spidereko' while a spider runs: from a terminal just say so; started any other way
+            # (a double-click on the AppImage / the app icon) open the settings window of the running one
+            if os.isatty(0) or os.isatty(1):
+                print("spidereko is already running (pid %d). Open the settings with 'spidereko -settings', "
+                      "change one, e.g. 'spidereko -speed 600', or stop it with 'spidereko -stop'." % pid)
+                return 0
+            args.settings = True
+        if tell_running(pid):
+            return 0                            # (else it ended just now - start a fresh one below)
     if args.off and not args.settings:
         return 0                                # -off never starts anything
-    if not try_lock():
+    if not try_lock():                          # somebody else started a spider in this very moment
+        pid = running_pid()
+        if pid and (changed or args.settings) and tell_running(pid):
+            return 0
         print("spidereko is already running.")
         return 0
     if not conf["enabled"] and not args.settings:
